@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 26
+const cudaTunePlanVersion = 29
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -35,11 +35,12 @@ type CUDATunePlan struct {
 	UseDecoupledMIPS bool   `json:"use_decoupled_mips"`
 	SplitKAttnSeq    uint32 `json:"splitk_attn_seq"`
 
-	// B=9..16 empirical winners
-	QKV16Mode    int  `json:"qkv16_mode"`    // 0=QKVReg16, 1=QKV16 TC, 2=separate TC16
-	GateUp16Mode int  `json:"gateup16_mode"` // 0=GateUpReg16, 1=GateUp16 TC, 2=separate TC16
-	UseWoReg16   bool `json:"use_wo_reg16"`  // true=Reg16, false=TC16
-	UseW2Reg16   bool `json:"use_w2_reg16"`  // true=Reg16, false=TC16
+	// B=1..8 & B=9..16 empirical winners
+	UseDualGateUp8 bool `json:"use_dual_gateup_8"` // Fused Dual-GEMM GateUp+SwiGLU + single-input Had32 (Kernel Lab winner!)
+	QKV16Mode      int  `json:"qkv16_mode"`        // 0=QKVReg16, 1=QKV16 TC, 2=separate TC16
+	GateUp16Mode   int  `json:"gateup16_mode"`     // 0=GateUpReg16, 1=GateUp16 TC, 2=separate TC16, 3=DualGateUp+SwiGLU16
+	UseWoReg16     bool `json:"use_wo_reg16"`      // true=Reg16, false=TC16
+	UseW2Reg16     bool `json:"use_w2_reg16"`      // true=Reg16, false=TC16
 
 	// B=17..32 empirical winners
 	UseQKVReg32  bool   `json:"use_qkv_reg32"`  // true=QKVReg32, false=QKV64
@@ -57,9 +58,11 @@ type CUDATunePlan struct {
 	UseWoStreamK64 bool   `json:"use_wo_streamk_64"` // Marlin Stream-K vs discrete Split-K for Wo
 	UseW2StreamK64 bool   `json:"use_w2_streamk_64"` // Marlin Stream-K vs discrete Split-K for W2
 
-	// Multi-seq attention & B>=65 prefill empirical winners
-	UseTCAttnDec        bool   `json:"use_tc_attn_dec"`        // Tensor-Core XQA decode vs CUDA-core multi-seq decode
-	UseW4AttnDec        bool   `json:"use_w4_attn_dec"`        // 4-warp high-occupancy (9.5KB SMEM) GQA decode vs 8-warp split
+	// Multi-seq attention (split-regime B<=16 vs B>=17) & B>=65 prefill empirical winners
+	UseTCAttnDecSmall   bool   `json:"use_tc_attn_dec_small"`  // B<=16: Tensor-Core XQA decode vs CUDA-core
+	UseW4AttnDecSmall   bool   `json:"use_w4_attn_dec_small"`  // B<=16: 4-warp GQA decode vs 8-warp
+	UseTCAttnDec        bool   `json:"use_tc_attn_dec"`        // B>=17: Tensor-Core XQA decode vs CUDA-core multi-seq decode
+	UseW4AttnDec        bool   `json:"use_w4_attn_dec"`        // B>=17: 4-warp high-occupancy (.minnctapersm 2) GQA decode vs 8-warp split
 	UsePrefill128       bool   `json:"use_prefill_128"`        // B>=65: 64x128 vs 64x64 W4A8 TC prefill GEMM
 	UsePrefillQKV       bool   `json:"use_prefill_qkv"`        // B>=65: Fused 1-launch QKV vs 3 separate projections
 	UsePrefillGateUp128 bool   `json:"use_prefill_gateup_128"` // B>=65 (UsePrefill128): Fused 1-launch GateUp128 vs separate w1/w3
@@ -660,28 +663,45 @@ func (e *Engine) runCombinatorialAutoTune() {
 			modes = append(modes, 2)
 			e.tunePlan.QKV16Mode = modes[competeGraphs(burstLayers, 2, cands...)]
 		}
-		if hidden%16 == 0 {
-			cands := []func(*cudaLayer){
+		if hidden%16 == 0 && !e.Spec.UseGeGLU {
+			e.tunePlan.UseDualGateUp8 = competeGraphs(burstLayers, 2,
 				func(l *cudaLayer) {
-					e.launchMatVecW4A8GateUpReg16(l, e.dXFP16, e.dXScale, 16)
-					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 16)
+					e.launchMatVecW4A8GateUpReg8(l, e.dXFP16, e.dXScale, 8)
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 8)
 				},
-			}
-			modes := []int{0}
-			if hidden%64 == 0 {
+				func(l *cudaLayer) {
+					e.launchMatVecW4A8DualGateUpSwiGLU8(l, e.dXFP16, e.dXScale, 8)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, 8)
+				},
+			) == 1
+		}
+		if hidden%16 == 0 {
+			if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU {
+				// Keep B=9..16 bit-exact with B=1..8 DualGateUp (both use KSlices=8 in-register SwiGLU -> Had32!)
+				e.tunePlan.GateUp16Mode = 3
+			} else {
+				cands := []func(*cudaLayer){
+					func(l *cudaLayer) {
+						e.launchMatVecW4A8GateUpReg16(l, e.dXFP16, e.dXScale, 16)
+						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 16)
+					},
+				}
+				modes := []int{0}
+				if hidden%64 == 0 {
+					cands = append(cands, func(l *cudaLayer) {
+						e.launchMatVecW4A8GateUp16(l, e.dXFP16, e.dXScale, 16)
+						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 16)
+					})
+					modes = append(modes, 1)
+				}
 				cands = append(cands, func(l *cudaLayer) {
-					e.launchMatVecW4A8GateUp16(l, e.dXFP16, e.dXScale, 16)
+					e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 16, 3, 1)
+					e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 16, 3, 1)
 					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 16)
 				})
-				modes = append(modes, 1)
+				modes = append(modes, 2)
+				e.tunePlan.GateUp16Mode = modes[competeGraphs(burstLayers, 2, cands...)]
 			}
-			cands = append(cands, func(l *cudaLayer) {
-				e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 16, 3, 1)
-				e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 16, 3, 1)
-				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 16)
-			})
-			modes = append(modes, 2)
-			e.tunePlan.GateUp16Mode = modes[competeGraphs(burstLayers, 2, cands...)]
 		}
 		e.tunePlan.UseWoReg16 = competeGraphs(burstLayers, 2,
 			func(l *cudaLayer) { e.launchMatVecI8Slim(l.wo, l.bo, e.dXFP16, e.dXScale, e.dX, 16, 1, 1) },
@@ -1050,12 +1070,10 @@ func (e *Engine) runCombinatorialAutoTune() {
 			}
 		}
 
-		// 2e. Multi-Seq Decode Attention (B=32 @ seqLen=64): 3-way competition!
-		//     0 = 8-warp split GQA (17.9KB SMEM) | 1 = Tensor-Core XQA | 2 = 4-warp high-occupancy W4 GQA (9.5KB SMEM)
+		// 2e. Split-Regime Multi-Seq Decode Attention (B=8 low-concurrency vs B=32 high-concurrency): 3-way competition!
+		//     0 = 8-warp split GQA (17.9KB SMEM) | 1 = Tensor-Core XQA | 2 = 4-warp high-occupancy W4 GQA (9.5KB SMEM + .minnctapersm 2)
 		if len(e.layerKVDType) > 0 && e.layerKVDType[0] == kvcache.DTypeF16 && hd == 128 &&
 			nHeads/nKV >= 4 && e.maxSeqLen >= 32*128 {
-			const testB = uint32(32)
-			const testSeqCap = uint32(128)
 			ctrl := e.hCtrl.Int32s()
 			ctrl[0] = 1
 			ctrl[1] = 63
@@ -1066,24 +1084,54 @@ func (e *Engine) runCombinatorialAutoTune() {
 			_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)
 			_ = driver.StreamSynchronize(e.stream)
 
+			// Low concurrency (B=8, seqCap=512 -> TC XQA wins +46% on L4!)
 			lA, lB, lC := 0, 0, 0
+			winSmall := competeGraphs(burstLayers, 2,
+				func(_ *cudaLayer) {
+					e.tunePlan.UseTCAttnDecSmall = false
+					e.tunePlan.UseW4AttnDecSmall = false
+					e.launchAttnDecodeMultiSeq(lA%len(e.layers), nHeads, nKV, hd, 512, e.Spec.AttnScale, 8)
+					lA++
+				},
+				func(_ *cudaLayer) {
+					e.tunePlan.UseTCAttnDecSmall = true
+					e.tunePlan.UseW4AttnDecSmall = false
+					e.launchAttnDecodeMultiSeq(lB%len(e.layers), nHeads, nKV, hd, 512, e.Spec.AttnScale, 8)
+					lB++
+				},
+				func(_ *cudaLayer) {
+					e.tunePlan.UseTCAttnDecSmall = false
+					e.tunePlan.UseW4AttnDecSmall = true
+					e.launchAttnDecodeMultiSeq(lC%len(e.layers), nHeads, nKV, hd, 512, e.Spec.AttnScale, 8)
+					lC++
+				},
+			)
+			e.tunePlan.UseTCAttnDecSmall = (winSmall == 1)
+			e.tunePlan.UseW4AttnDecSmall = (winSmall == 2)
+
+			// High concurrency (B=32, seqLen=128 -> 4-warp high-occupancy wins +4-8% on L4 & T4!)
+			ctrl[1] = 127
+			ctrl[2] = 128
+			_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)
+			_ = driver.StreamSynchronize(e.stream)
+			lA, lB, lC = 0, 0, 0
 			win := competeGraphs(burstLayers, 2,
 				func(_ *cudaLayer) {
 					e.tunePlan.UseTCAttnDec = false
 					e.tunePlan.UseW4AttnDec = false
-					e.launchAttnDecodeMultiSeq(lA%len(e.layers), nHeads, nKV, hd, testSeqCap, e.Spec.AttnScale, testB)
+					e.launchAttnDecodeMultiSeq(lA%len(e.layers), nHeads, nKV, hd, 128, e.Spec.AttnScale, 32)
 					lA++
 				},
 				func(_ *cudaLayer) {
 					e.tunePlan.UseTCAttnDec = true
 					e.tunePlan.UseW4AttnDec = false
-					e.launchAttnDecodeMultiSeq(lB%len(e.layers), nHeads, nKV, hd, testSeqCap, e.Spec.AttnScale, testB)
+					e.launchAttnDecodeMultiSeq(lB%len(e.layers), nHeads, nKV, hd, 128, e.Spec.AttnScale, 32)
 					lB++
 				},
 				func(_ *cudaLayer) {
 					e.tunePlan.UseTCAttnDec = false
 					e.tunePlan.UseW4AttnDec = true
-					e.launchAttnDecodeMultiSeq(lC%len(e.layers), nHeads, nKV, hd, testSeqCap, e.Spec.AttnScale, testB)
+					e.launchAttnDecodeMultiSeq(lC%len(e.layers), nHeads, nKV, hd, 128, e.Spec.AttnScale, 32)
 					lC++
 				},
 			)

@@ -630,6 +630,31 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
 	if targetSM < 80 {
 		rxDecl = "    .reg .b32 %rx<8>;\n"
 	}
+	f16RegDecl := `    .reg .pred %pg, %pb, %pr, %pSplitK;
+    .reg .b16 %h0, %hs0, %hs1;
+    .reg .b32 %a<4>, %fb<4>, %p0, %p1, %rw<4>;
+` + rxDecl + `    .reg .s32 %c<32>;
+    .reg .u32 %tidx, %wid, %lane, %warpM, %warpN, %g, %t, %lx, %lc, %lcSmB, %lcW4B, %swzB, %swzW, %ldSwzB;
+    .reg .u32 %rowBase, %tokBase, %myRow0, %myRow, %myTok0, %ldRow, %ldTok0, %ldTok1;
+    .reg .u32 %M, %K, %B, %mode, %totalGrp, %splitK, %zId, %grpStart, %grpEnd, %nGrp, %grp, %tt, %u0, %u1;
+    .reg .u32 %swBase, %sxBase, %swLdA, %sxLdA, %swLdmA, %sxLdmA, %sAddr;
+    .reg .u64 %pw, %px, %pwSc, %pxSc, %pout, %pbias, %off, %addr, %tmp64;
+    .reg .u64 %wLdRow, %xLdRow0, %xLdRow1, %scPtr0, %scPtr1;
+    .reg .f32 %facc<32>, %gs0, %gs1, %xs0, %xs1, %xs2, %xs3, %xs4, %xs5, %xs6, %xs7, %f0, %bv0, %bv1;`
+	if f16Only {
+		// Kernel Lab Winner (Wave v26): omit unused FP32 epilogue regs so ptxas hits 124 regs on sm_89 (+4.85% W1, +2.40% W2)!
+		f16RegDecl = `    .reg .pred %pg, %pSplitK;
+    .reg .b16 %h0, %hs0, %hs1;
+    .reg .b32 %a<4>, %fb<4>, %p0, %p1, %rw<4>;
+` + rxDecl + `    .reg .s32 %c<32>;
+    .reg .u32 %tidx, %wid, %lane, %warpM, %warpN, %g, %t, %lx, %lc, %lcSmB, %lcW4B, %swzB, %swzW, %ldSwzB;
+    .reg .u32 %rowBase, %tokBase, %myRow0, %myRow, %myTok0, %ldRow, %ldTok0, %ldTok1;
+    .reg .u32 %M, %K, %B, %totalGrp, %splitK, %zId, %grpStart, %grpEnd, %nGrp, %grp, %tt, %u0, %u1;
+    .reg .u32 %swBase, %sxBase, %swLdA, %sxLdA, %swLdmA, %sxLdmA, %sAddr;
+    .reg .u64 %pw, %px, %pwSc, %pxSc, %pout, %off, %addr, %tmp64;
+    .reg .u64 %wLdRow, %xLdRow0, %xLdRow1, %scPtr0, %scPtr1;
+    .reg .f32 %facc<32>, %gs0, %gs1, %xs0, %xs1, %f0;`
+	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
     .param .u64 p_w4,
@@ -647,17 +672,7 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
 {
     .shared .align 128 .b32 s_buf[6144];
 
-    .reg .pred %%pg, %%pb, %%pr, %%pSplitK;
-    .reg .b16 %%h0, %%hs0, %%hs1;
-    .reg .b32 %%a<4>, %%fb<4>, %%p0, %%p1, %%rw<4>;
-%s    .reg .s32 %%c<32>;
-    .reg .u32 %%tidx, %%wid, %%lane, %%warpM, %%warpN, %%g, %%t, %%lx, %%lc, %%lcSmB, %%lcW4B, %%swzB, %%swzW, %%ldSwzB;
-    .reg .u32 %%rowBase, %%tokBase, %%myRow0, %%myRow, %%myTok0, %%ldRow, %%ldTok0, %%ldTok1;
-    .reg .u32 %%M, %%K, %%B, %%mode, %%totalGrp, %%splitK, %%zId, %%grpStart, %%grpEnd, %%nGrp, %%grp, %%tt, %%u0, %%u1;
-    .reg .u32 %%swBase, %%sxBase, %%swLdA, %%sxLdA, %%swLdmA, %%sxLdmA, %%sAddr;
-    .reg .u64 %%pw, %%px, %%pwSc, %%pxSc, %%pout, %%pbias, %%off, %%addr, %%tmp64;
-    .reg .u64 %%wLdRow, %%xLdRow0, %%xLdRow1, %%scPtr0, %%scPtr1;
-    .reg .f32 %%facc<32>, %%gs0, %%gs1, %%xs0, %%xs1, %%xs2, %%xs3, %%xs4, %%xs5, %%xs6, %%xs7, %%f0, %%bv0, %%bv1;
+%s
 
     ld.param.u64 %%pw, [p_w4]; ld.param.u64 %%px, [p_x]; ld.param.u64 %%pwSc, [p_wScale];
     ld.param.u32 %%M, [p_M]; ld.param.u32 %%K, [p_K]; ld.param.u32 %%B, [p_B];
@@ -675,25 +690,11 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
 
     shr.u32 %%u0, %%lx, 1; and.b32 %%u0, %%u0, 3; xor.b32 %%u0, %%lc, %%u0; shl.b32 %%ldSwzB, %%u0, 4;
 
-    // Group-8 M-tile L2 CTA swizzling
+    // Contiguous X-major CTA rasterization (Kernel Lab Winner: beats Group-8 swizzle by +0.7-0.8%% on L2-resident X!)
     mov.u32 %%u0, %%ctaid.y; mov.u32 %%u1, %%ctaid.x;
-    mov.u32 %%tt, %%nctaid.x;
-    setp.le.u32 %%pg, %%tt, 1; @%%pg bra %s_NOSWZ;
-    mad.lo.u32 %%grp, %%u0, %%tt, %%u1;
-    mov.u32 %%u0, %%nctaid.y;
-    shl.b32 %%u1, %%tt, 3;
-    div.u32 %%myRow0, %%grp, %%u1;
-    rem.u32 %%myTok0, %%grp, %%u1;
-    shl.b32 %%myRow, %%myRow0, 3;
-    sub.u32 %%tt, %%u0, %%myRow;
-    min.u32 %%tt, %%tt, 8;
-    rem.u32 %%u1, %%myTok0, %%tt;
-    add.u32 %%u0, %%myRow, %%u1;
-    div.u32 %%u1, %%myTok0, %%tt;
-%s_NOSWZ:
     shl.b32 %%rowBase, %%u0, 6;
     shl.b32 %%tokBase, %%u1, 7;
-`, name, rxDecl, pfx, pfx)
+`, name, f16RegDecl)
 	mode := 0
 	if f16Only {
 		mode = 1
@@ -751,22 +752,8 @@ func emitGemmW4A8_QKV_64x128DB(b *strings.Builder, targetSM int) {
 
     shr.u32 %%u0, %%lx, 1; and.b32 %%u0, %%u0, 3; xor.b32 %%u0, %%lc, %%u0; shl.b32 %%ldSwzB, %%u0, 4;
 
-    // Group-8 M-tile L2 CTA swizzling
+    // Contiguous X-major CTA rasterization (Kernel Lab Winner)
     mov.u32 %%u0, %%ctaid.y; mov.u32 %%u1, %%ctaid.x;
-    mov.u32 %%tt, %%nctaid.x;
-    setp.le.u32 %%pg, %%tt, 1; @%%pg bra W4QKV128_NOSWZ;
-    mad.lo.u32 %%grp, %%u0, %%tt, %%u1;
-    mov.u32 %%u0, %%nctaid.y;
-    shl.b32 %%u1, %%tt, 3;
-    div.u32 %%myRow0, %%grp, %%u1;
-    rem.u32 %%myTok0, %%grp, %%u1;
-    shl.b32 %%myRow, %%myRow0, 3;
-    sub.u32 %%tt, %%u0, %%myRow;
-    min.u32 %%tt, %%tt, 8;
-    rem.u32 %%u1, %%myTok0, %%tt;
-    add.u32 %%u0, %%myRow, %%u1;
-    div.u32 %%u1, %%myTok0, %%tt;
-W4QKV128_NOSWZ:
     shl.b32 %%gRowBase, %%u0, 6;
     shl.b32 %%tokBase, %%u1, 7;
 
@@ -844,22 +831,8 @@ func emitGemmW4A8_GateUp_64x128DB(b *strings.Builder, targetSM int) {
 
     shr.u32 %%u0, %%lx, 1; and.b32 %%u0, %%u0, 3; xor.b32 %%u0, %%lc, %%u0; shl.b32 %%ldSwzB, %%u0, 4;
 
-    // Group-8 M-tile L2 CTA swizzling
+    // Contiguous X-major CTA rasterization (Kernel Lab Winner)
     mov.u32 %%u0, %%ctaid.y; mov.u32 %%u1, %%ctaid.x;
-    mov.u32 %%tt, %%nctaid.x;
-    setp.le.u32 %%pg, %%tt, 1; @%%pg bra W4GU128_NOSWZ;
-    mad.lo.u32 %%grp, %%u0, %%tt, %%u1;
-    mov.u32 %%u0, %%nctaid.y;
-    shl.b32 %%u1, %%tt, 3;
-    div.u32 %%myRow0, %%grp, %%u1;
-    rem.u32 %%myTok0, %%grp, %%u1;
-    shl.b32 %%myRow, %%myRow0, 3;
-    sub.u32 %%tt, %%u0, %%myRow;
-    min.u32 %%tt, %%tt, 8;
-    rem.u32 %%u1, %%myTok0, %%tt;
-    add.u32 %%u0, %%myRow, %%u1;
-    div.u32 %%u1, %%myTok0, %%tt;
-W4GU128_NOSWZ:
     shl.b32 %%gRowBase, %%u0, 6;
     shl.b32 %%tokBase, %%u1, 7;
 

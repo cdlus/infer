@@ -278,6 +278,10 @@ func emitAttnDecodeMultiSeqF16Core(b *strings.Builder, targetSM int, name, pfx s
 	sRedPerHead := nWarps * 528
 	sRedTotal := 4 * sRedPerHead
 	warpMask := nWarps - 1
+	minDir := ""
+	if nWarps >= 8 {
+		minDir = ".minnctapersm 2\n"
+	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
     .param .u64 p_dQ,
@@ -296,7 +300,9 @@ func emitAttnDecodeMultiSeqF16Core(b *strings.Builder, targetSM int, name, pfx s
     .param .u32 p_groupK,
     .param .u32 p_sharedPrefix,
     .param .f32 p_attnScale
-) {
+)
+.maxntid 32, %d, 1
+%s{
     // s_Q: 4 Q-heads x 128 f16 (1,024B) | s_red: 4 heads x %d warps x 528B = %dB
     .shared .align 16 .b32 s_Q[256];
     .shared .align 16 .b8  s_red[%d];
@@ -449,7 +455,7 @@ func emitAttnDecodeMultiSeqF16Core(b *strings.Builder, targetSM int, name, pfx s
     @%%pD add.u64 %%addr, %%pvc, %%off; @%%pD %s.v2.b32 {%%hp01, %%hp23}, [%%addr];
 
     // 2. Score all gCnt <= 4 Q-heads against the SAME K[slot] in native f16x2 + 1-ex2 log2-space softmax!
-`, name, nWarps, sRedTotal, sRedTotal, pfx, pfx, warpMask, warpMask, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, warpMask, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, kvLd, kvLd)
+`, name, nWarps, minDir, nWarps, sRedTotal, sRedTotal, pfx, pfx, warpMask, warpMask, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, warpMask, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, pfx, kvLd, kvLd)
 	for g := 0; g < 4; g++ {
 		if g > 0 {
 			fmt.Fprintf(b, "    @!%%pG%d bra %s_VACC;\n", g, pfx)

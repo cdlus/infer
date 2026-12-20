@@ -3682,6 +3682,7 @@ func emitGemmW4A8_Reg_16x8(b *strings.Builder, targetSM int) {
     .param .u32 p_mode
 )
 .maxntid 128, 1, 1
+.minnctapersm 2
 {
     .shared .align 16 .f32 s_red[512]; // ONLY 2,048B SMEM -> 100% occupancy!
     .reg .pred %pg, %pb, %pr, %pF16, %pR0, %pR1, %pT0, %pT1;
@@ -3713,6 +3714,7 @@ func emitGemmW4A8_QKV_Reg_16x8(b *strings.Builder, targetSM int) {
     .param .u32 p_qDim, .param .u32 p_kvDim, .param .u32 p_K, .param .u32 p_B
 )
 .maxntid 128, 1, 1
+.minnctapersm 2
 {
     .shared .align 16 .f32 s_red[512];
     .reg .pred %pg, %pb, %pQ, %pK, %pR0, %pR1, %pT0, %pT1;
@@ -3757,6 +3759,7 @@ func emitGemmW4A8_GateUp_Reg_16x8(b *strings.Builder, targetSM int) {
     .param .u32 p_M,   .param .u32 p_K, .param .u32 p_B
 )
 .maxntid 128, 1, 1
+.minnctapersm 2
 {
     .shared .align 16 .f32 s_red[512];
     .reg .pred %pg, %pIsUp, %pR0, %pR1, %pT0, %pT1;
@@ -4153,6 +4156,10 @@ func emitGemmW4A8_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kSlice
 	if kSlices == 2 {
 		sred = nSlices * 256
 	}
+	minDir := ""
+	if nSlices == 1 {
+		minDir = ".minnctapersm 2\n"
+	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
     .param .u64 p_w4,
@@ -4167,7 +4174,7 @@ func emitGemmW4A8_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kSlice
     .param .u32 p_mode
 )
 .maxntid %d, 1, 1
-{
+%s{
     .shared .align 16 .f32 s_red[%d];
     .reg .pred %%pg, %%pb, %%pr, %%pF16;
     .reg .b16 %%h0, %%hs0, %%hs1;
@@ -4181,7 +4188,7 @@ func emitGemmW4A8_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kSlice
     ld.param.u64 %%pw, [p_w4]; ld.param.u64 %%px, [p_x]; ld.param.u64 %%pwSc, [p_wScale];
     ld.param.u32 %%M, [p_M]; ld.param.u32 %%K, [p_K]; ld.param.u32 %%B, [p_B];
     mov.u32 %%u0, %%ctaid.y; shl.b32 %%rowBase, %%u0, 4;
-`, name, threads, sred)
+`, name, threads, minDir, sred)
 	emitW4Reg16xNCore(b, pfx, 0, nSlices, kSlices, targetSM)
 }
 
@@ -4190,6 +4197,10 @@ func emitGemmW4A8_QKV_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kS
 	sred := 1024
 	if kSlices == 2 {
 		sred = nSlices * 256
+	}
+	minDir := ""
+	if nSlices == 1 {
+		minDir = ".minnctapersm 2\n"
 	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
@@ -4201,7 +4212,7 @@ func emitGemmW4A8_QKV_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kS
     .param .u32 p_qDim, .param .u32 p_kvDim, .param .u32 p_K, .param .u32 p_B
 )
 .maxntid %d, 1, 1
-{
+%s{
     .shared .align 16 .f32 s_red[%d];
     .reg .pred %%pg, %%pb, %%pQ, %%pK;
     .reg .b16 %%hs0, %%hs1;
@@ -4229,7 +4240,7 @@ func emitGemmW4A8_QKV_Reg_16xN(b *strings.Builder, name, pfx string, nSlices, kS
     ld.param.u64 %%pw, [p_wq]; ld.param.u64 %%pwSc, [p_sq]; ld.param.u64 %%pbias, [p_bq]; ld.param.u64 %%pout, [p_dq];
     mov.u32 %%rowBase, %%gRowBase; mov.u32 %%M, %%qDim;
 %s_RUN:
-`, name, threads, sred, pfx, pfx, pfx, pfx, pfx, pfx, pfx)
+`, name, threads, minDir, sred, pfx, pfx, pfx, pfx, pfx, pfx, pfx)
 	emitW4Reg16xNCore(b, pfx, 1, nSlices, kSlices, targetSM)
 }
 
@@ -4238,6 +4249,10 @@ func emitGemmW4A8_GateUp_Reg_16xN(b *strings.Builder, name, pfx string, nSlices,
 	sred := 1024
 	if kSlices == 2 {
 		sred = nSlices * 256
+	}
+	minDir := ""
+	if nSlices == 1 {
+		minDir = ".minnctapersm 2\n"
 	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
@@ -4248,7 +4263,7 @@ func emitGemmW4A8_GateUp_Reg_16xN(b *strings.Builder, name, pfx string, nSlices,
     .param .u32 p_M,   .param .u32 p_K, .param .u32 p_B
 )
 .maxntid %d, 1, 1
-{
+%s{
     .shared .align 16 .f32 s_red[%d];
     .reg .pred %%pg, %%pIsUp;
     .reg .b16 %%h0, %%hs0, %%hs1;
@@ -4271,7 +4286,7 @@ func emitGemmW4A8_GateUp_Reg_16xN(b *strings.Builder, name, pfx string, nSlices,
     ld.param.u64 %%pw, [p_w3]; ld.param.u64 %%pwSc, [p_s3]; ld.param.u64 %%pout, [p_o3];
     sub.u32 %%rowBase, %%gRowBase, %%M;
 %s_RUN:
-`, name, threads, sred, pfx, pfx, pfx, pfx)
+`, name, threads, minDir, sred, pfx, pfx, pfx, pfx)
 	emitW4Reg16xNCore(b, pfx, 2, nSlices, kSlices, targetSM)
 }
 

@@ -68,9 +68,12 @@ var AllKernelNames = []string{
 	"gemm_w4a8_reg_16x8",
 	"gemm_w4a8_qkv_reg_16x8",
 	"gemm_w4a8_gateup_reg_16x8",
+	"gemm_w4a8_dual_gu_swiglu_16x8",
 	"gemm_w4a8_reg_16x16",
 	"gemm_w4a8_qkv_reg_16x16",
 	"gemm_w4a8_gateup_reg_16x16",
+	"gemm_w4a8_dual_gu_swiglu_16x16",
+	"had32_quant_f16_to_i8",
 	"gemm_w4a8_reg_16x32",
 	"gemm_w4a8_qkv_reg_16x32",
 	"gemm_w4a8_gateup_reg_16x32",
@@ -220,6 +223,11 @@ func BuildModule(targetSM int) string {
 	emitGemmPrefillKernels(&b)
 	emitGemmI8PrefillKernels(&b, sm)
 	emitAdaGemmKernels(&b, sm)
+	// Kernel Lab Pareto Winners (Wave v26): Fused Dual-GEMM GateUp+In-Register SwiGLU + Single-Input Had32 Quantizer (B=1..16)
+	// Both 16x8 and 16x16 use KSlices=8 so B=1..8 and B=9..16 share BIT-FOR-BIT identical K-reduction order!
+	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x8", TileN: 8, KSlices: 8, UnsignedNibble: true})
+	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x16", TileN: 16, KSlices: 8, UnsignedNibble: true, MinCTA: 2})
+	emitHad32QuantF16ToI8Named(&b, "had32_quant_f16_to_i8")
 	emitStreamKGemmKernels(&b, sm)
 	emitAttnPrefillF16TC(&b, sm)
 	emitBatchDecodeKernels(&b, sm)

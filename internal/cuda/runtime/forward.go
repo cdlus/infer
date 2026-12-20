@@ -1233,10 +1233,21 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 			if !ffnNormReady {
 				e.launchRMSNormI8(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
 			}
+			usedDualGU := false
 			if uB <= 8 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+				if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU {
+					e.launchMatVecW4A8DualGateUpSwiGLU8(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else {
+					e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+				}
 			} else if uB <= 16 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
+				if e.tunePlan.GateUp16Mode == 3 && !e.Spec.UseGeGLU {
+					e.launchMatVecW4A8DualGateUpSwiGLU16(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp16(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp16Mode == 2 {
 					e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
@@ -1266,7 +1277,9 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 				e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
 				e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 			}
-			e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			if !usedDualGU {
+				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			}
 			if cl.postFFNNorm.Present {
 				e.launchMatVecI8Slim(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB2, uB, 0, 1)
 				e.launchRMSNorm(e.dXB2, cl.postFFNNorm.Ptr, e.dXB2, dim, eps, uB)
@@ -2529,13 +2542,20 @@ func (e *Engine) launchAttnDecodeMultiSeqTree(layer int, blockTable, seqLens, tr
 		return
 	}
 	// XQA / FlashInfer Tensor-Core GQA Decode & Speculative-Verify (packs groupK*gqa query rows into 16-row MMA tiles!).
-	// Dispatch automatically on linear speculative verify when bStreams*nKV saturates all SMs (2.9-3.0x faster!) or when autotuner selects TC decode.
+	// Split-regime dispatch (Kernel Lab Winner): low concurrency (B<=16) uses UseTCAttnDecSmall (+46% on L4),
+	// while high concurrency (B>=17) uses UseTCAttnDec / UseW4AttnDec (+6-8% 4-warp occupancy win on B=32/64!).
+	wantTC := e.tunePlan.UseTCAttnDec
+	wantW4 := e.tunePlan.UseW4AttnDec
+	if B <= 16 || seqCap <= 64 {
+		wantTC = e.tunePlan.UseTCAttnDecSmall
+		wantW4 = e.tunePlan.UseW4AttnDecSmall
+	}
 	if treeMask == 0 && ldt == kvcache.DTypeF16 && (hd == 64 || hd == 128) {
 		bStreams := B
 		if groupK > 1 {
 			bStreams = B / groupK
 		}
-		if (groupK > 1 && bStreams*nKV >= uint32(e.Info.MultiProcessorCount)) || (e.tunePlan.UseTCAttnDec && bStreams*nKV >= 32) {
+		if (groupK > 1 && bStreams*nKV >= uint32(e.Info.MultiProcessorCount)) || (wantTC && bStreams*nKV >= 32) {
 			gqa := nHeads / nKV
 			mTiles := (groupK*gqa + 15) / 16
 			e.setPtr(0, e.dQ)
@@ -2557,9 +2577,9 @@ func (e *Engine) launchAttnDecodeMultiSeqTree(layer int, blockTable, seqLens, tr
 			return
 		}
 	}
-	// 4-Warp High-Occupancy GQA FlashDecode (9.5KB SMEM -> 4-6 CTAs/SM on T4, 8-10 CTAs/SM on L4,
+	// 4-Warp High-Occupancy GQA FlashDecode (9.5KB SMEM + .minnctapersm 2 -> 4-6 CTAs/SM on T4, 8-10 CTAs/SM on L4,
 	// 0 idle warps, 2x faster merge, Canonical-Warp bit-exact Tree FlashDecoding across B=1..64!)
-	if ldt == kvcache.DTypeF16 && e.tunePlan.UseW4AttnDec {
+	if ldt == kvcache.DTypeF16 && wantW4 {
 		gqa := nHeads / nKV
 		gTiles := (gqa + 3) / 4
 		e.setPtr(0, e.dQ)
@@ -3273,6 +3293,44 @@ func (e *Engine) launchMatVecW4A8GateUpReg8(cl *cudaLayer, xI8, xScale driver.De
 	e.setU32(9, uint32(e.Spec.Dim))
 	e.setU32(10, B)
 	e.launch(e.k.gemmW4A8GateUpReg8, 1, (2*hidden)/16, 1, 128, 1, 1, 11)
+}
+
+func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU8(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
+	hidden := uint32(e.Spec.HiddenDim)
+	e.setPtr(0, cl.w1.PtrW4)
+	e.setPtr(1, cl.w3.PtrW4)
+	e.setPtr(2, cl.w1.ScaleW4)
+	e.setPtr(3, cl.w3.ScaleW4)
+	e.setPtr(4, xI8)
+	e.setPtr(5, xScale)
+	e.setPtr(6, e.dHB)
+	e.setU32(7, hidden)
+	e.setU32(8, uint32(e.Spec.Dim))
+	e.setU32(9, B)
+	e.launch(e.k.gemmW4A8DualGU8, 1, (hidden+15)/16, 1, 256, 1, 1, 10)
+}
+
+func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU16(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
+	hidden := uint32(e.Spec.HiddenDim)
+	e.setPtr(0, cl.w1.PtrW4)
+	e.setPtr(1, cl.w3.PtrW4)
+	e.setPtr(2, cl.w1.ScaleW4)
+	e.setPtr(3, cl.w3.ScaleW4)
+	e.setPtr(4, xI8)
+	e.setPtr(5, xScale)
+	e.setPtr(6, e.dHB)
+	e.setU32(7, hidden)
+	e.setU32(8, uint32(e.Spec.Dim))
+	e.setU32(9, B)
+	e.launch(e.k.gemmW4A8DualGU16, 1, (hidden+15)/16, 1, 256, 1, 1, 10)
+}
+
+func (e *Engine) launchHad32QuantF16ToI8(inF16, outI8, outScale driver.DevicePtr, K, B uint32) {
+	e.setPtr(0, inF16)
+	e.setPtr(1, outI8)
+	e.setPtr(2, outScale)
+	e.setU32(3, K)
+	e.launch(e.k.had32QuantF16ToI8, B, 1, 1, 256, 1, 1, 4)
 }
 
 func (e *Engine) launchMatVecW4A8QKVReg16(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
