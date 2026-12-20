@@ -2607,13 +2607,15 @@ func (e *Engine) launchAttnDecodeMultiSeqTree(layer int, blockTable, seqLens, tr
 		return
 	}
 	// XQA / FlashInfer Tensor-Core GQA Decode & Speculative-Verify (packs groupK*gqa query rows into 16-row MMA tiles!).
-	// Split-regime dispatch (Kernel Lab Winner): low concurrency (B<=16) uses UseTCAttnDecSmall (+46% on L4),
-	// while high concurrency (B>=17) uses UseTCAttnDec / UseW4AttnDec (+6-8% 4-warp occupancy win on B=32/64!).
+	// Split-regime dispatch (Kernel Lab Winner): B<=16 uses Small, B=17..32 uses 32, B>=33 uses 64!
 	wantTC := e.tunePlan.UseTCAttnDec
 	wantW4 := e.tunePlan.UseW4AttnDec
-	if B <= 16 || seqCap <= 64 {
+	if B <= 16 {
 		wantTC = e.tunePlan.UseTCAttnDecSmall
 		wantW4 = e.tunePlan.UseW4AttnDecSmall
+	} else if B > 32 {
+		wantTC = e.tunePlan.UseTCAttnDec64
+		wantW4 = e.tunePlan.UseW4AttnDec64
 	}
 	if treeMask == 0 && ldt == kvcache.DTypeF16 && (hd == 64 || hd == 128) {
 		bStreams := B
@@ -3467,7 +3469,7 @@ func (e *Engine) launchMatVecW4A8B1(w, bias cudaTensor, xI8, xScale, out driver.
 	e.setU32(6, uint32(w.Rows))
 	e.setU32(7, uint32(w.Cols))
 	e.setU32(8, mode)
-	e.launch(e.k.matvecW4A8, (uint32(w.Rows)+15)/16, 1, 1, 32, 8, 1, 9)
+	e.launch(e.k.matvecW4A8, (uint32(w.Rows)+3)/4, 1, 1, 32, 4, 1, 9)
 }
 
 func (e *Engine) launchMatVecW4A8B1QKV(cl *cudaLayer, xI8, xScale driver.DevicePtr) {

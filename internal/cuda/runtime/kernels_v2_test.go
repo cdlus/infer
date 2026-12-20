@@ -793,17 +793,17 @@ func TestCUDATokenTreeSpecParity(t *testing.T) {
 	}
 	out8 := make([]int, testB)
 	outW4 := make([]int, testB)
-	savedW4, savedTC := ce.tunePlan.UseW4AttnDec, ce.tunePlan.UseTCAttnDec
-	ce.tunePlan.UseTCAttnDec = false
+	savedW4, savedTC := ce.tunePlan.UseW4AttnDecSmall, ce.tunePlan.UseTCAttnDecSmall
+	ce.tunePlan.UseTCAttnDecSmall = false
 
 	ce.ResetKV()
-	ce.tunePlan.UseW4AttnDec = false
+	ce.tunePlan.UseW4AttnDecSmall = false
 	for p := 0; p < 8; p++ {
 		ce.ForwardBatchMultiSeqGreedy(toks16, p, testSeqCap, out8)
 	}
 
 	ce.ResetKV()
-	ce.tunePlan.UseW4AttnDec = true
+	ce.tunePlan.UseW4AttnDecSmall = true
 	if ce.batchGraphExec != 0 {
 		driver.GraphExecDestroy(ce.batchGraphExec)
 		ce.batchGraphExec = 0
@@ -815,7 +815,7 @@ func TestCUDATokenTreeSpecParity(t *testing.T) {
 	for p := 0; p < 8; p++ {
 		ce.ForwardBatchMultiSeqGreedy(toks16, p, testSeqCap, outW4)
 	}
-	ce.tunePlan.UseW4AttnDec, ce.tunePlan.UseTCAttnDec = savedW4, savedTC
+	ce.tunePlan.UseW4AttnDecSmall, ce.tunePlan.UseTCAttnDecSmall = savedW4, savedTC
 	for i := 0; i < testB; i++ {
 		if outW4[i] != out8[i] {
 			t.Fatalf("W4 GQA attention parity mismatch at stream %d: got %d, want %d", i, outW4[i], out8[i])

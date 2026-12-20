@@ -655,6 +655,10 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
     .reg .u64 %wLdRow, %xLdRow0, %xLdRow1, %scPtr0, %scPtr1;
     .reg .f32 %facc<32>, %gs0, %gs1, %xs0, %xs1, %f0;`
 	}
+	minDir := ""
+	if !f16Only {
+		minDir = ".minnctapersm 2\n"
+	}
 	fmt.Fprintf(b, `
 .visible .entry %s(
     .param .u64 p_w4,
@@ -669,7 +673,7 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
     .param .u32 p_mode
 )
 .maxntid 256, 1, 1
-{
+%s{
     .shared .align 128 .b32 s_buf[6144];
 
 %s
@@ -694,7 +698,7 @@ func emitW4TC64x128Core(b *strings.Builder, name, pfx string, f16Only bool, targ
     mov.u32 %%u0, %%ctaid.y; mov.u32 %%u1, %%ctaid.x;
     shl.b32 %%rowBase, %%u0, 6;
     shl.b32 %%tokBase, %%u1, 7;
-`, name, f16RegDecl)
+`, name, minDir, f16RegDecl)
 	mode := 0
 	if f16Only {
 		mode = 1

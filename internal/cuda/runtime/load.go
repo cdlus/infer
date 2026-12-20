@@ -762,6 +762,7 @@ func (e *Engine) resolveKernels() error {
 	if e.k.attnDecodeMultiSeq, err = get("attn_decode_multiseq_f16"); err != nil {
 		return err
 	}
+	_ = driver.FuncSetAttribute(e.k.attnDecodeMultiSeq, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnDecodeMultiSeqW4, err = get("attn_decode_multiseq_f16_w4"); err != nil {
 		return err
 	}

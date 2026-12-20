@@ -280,6 +280,8 @@ func emitAttnDecodeMultiSeqF16Core(b *strings.Builder, targetSM int, name, pfx s
 	warpMask := nWarps - 1
 	minDir := ""
 	if nWarps >= 8 {
+		minDir = ".minnctapersm 3\n"
+	} else if nWarps == 4 {
 		minDir = ".minnctapersm 2\n"
 	}
 	fmt.Fprintf(b, `
