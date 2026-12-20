@@ -2945,7 +2945,11 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 			gTiles := (gqa + 3) / 4
 			gqaSplits := uint32(AttnSplitK)
 			if sm := uint32(e.Info.MultiProcessorCount); sm > 0 && nKV*gTiles > 0 {
-				s := (3*sm + nKV*gTiles - 1) / (nKV * gTiles)
+				waves := uint32(3)
+				if maxSeq >= 4096 {
+					waves = 4
+				}
+				s := (waves*sm + nKV*gTiles - 1) / (nKV * gTiles)
 				if s < 4 {
 					s = 4
 				}
@@ -2970,7 +2974,11 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 			e.setU32(14, gqaSplits)
 			e.setU32(15, budgetPages)
 			e.setF32(16, scale)
-			e.launch(e.k.attnDecodeFP8GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 17)
+			fn := e.k.attnDecodeFP8GQASplitK
+			if hd == 64 || hd == 128 {
+				fn = e.k.attnDecodeFP8GQATCSplitK
+			}
+			e.launch(fn, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 17)
 
 			e.launchAttnSplitKReduceOut(out, outI8, outScale, nQ, hd, gqaSplits)
 			return

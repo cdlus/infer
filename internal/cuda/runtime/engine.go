@@ -15,7 +15,8 @@ import (
 
 const (
 	// MaxPrefillBatch is the pre-allocated chunk size for Tensor Core Prefill (0 runtime allocs).
-	MaxPrefillBatch = 512
+	// 640 = 10x64 = 5x128 -> exact 320 CTAs = 4.00 waves on 40-SM T4 (0% tail-wave waste vs 20% at 512!).
+	MaxPrefillBatch = 640
 	// MaxSpecVerify is the maximum parallel token batch for zero-alloc batched speculative verification.
 	MaxSpecVerify = 16
 	// MaxBatchDecode is the maximum concurrent independent decode streams supported on GPU (0 allocs).
@@ -283,6 +284,7 @@ type cudaKernels struct {
 	attnQuestTopK                   driver.Function
 	attnDecodeF16SplitK             driver.Function
 	attnDecodeF16GQASplitK          driver.Function
+	attnDecodeF16GQATCSplitK        driver.Function
 	attnDecodeMultiSeq              driver.Function
 	attnDecodeMultiSeqW4            driver.Function
 	attnDecodeMultiSeqF16TC         driver.Function
@@ -291,10 +293,12 @@ type cudaKernels struct {
 	attnDecodeMultiSeqFP8           driver.Function
 	attnDecodeFP8SplitK             driver.Function
 	attnDecodeFP8GQASplitK          driver.Function
+	attnDecodeFP8GQATCSplitK        driver.Function
 	attnSplitKReduce      driver.Function
 	attnSplitKReduceI8    driver.Function
 	attnDecodeQ8_0        driver.Function
 	attnDecodeTurbo4Split driver.Function
+	attnDecodeTurbo4GQATCSplitK driver.Function
 	attnPrefillF16        driver.Function
 	attnPrefillF16TC      driver.Function
 	attnPrefillF16GQATC   driver.Function

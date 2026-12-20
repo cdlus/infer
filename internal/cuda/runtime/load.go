@@ -828,8 +828,11 @@ func (e *Engine) resolveKernels() error {
 	if e.k.attnDecodeF16GQASplitK, err = get("attn_decode_f16_gqa_splitk"); err != nil {
 		return err
 	}
-	// Request 64KB SMEM carveout so 8-warp attn_decode_f16_gqa_splitk (17.9KB SMEM) fits 2 CTAs/SM = 50% occupancy!
 	_ = driver.FuncSetAttribute(e.k.attnDecodeF16GQASplitK, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
+	if e.k.attnDecodeF16GQATCSplitK, err = get("attn_decode_f16_gqa_tc_splitk"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnDecodeF16GQATCSplitK, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnDecodeMultiSeq, err = get("attn_decode_multiseq_f16"); err != nil {
 		return err
 	}
@@ -859,6 +862,10 @@ func (e *Engine) resolveKernels() error {
 		return err
 	}
 	_ = driver.FuncSetAttribute(e.k.attnDecodeFP8GQASplitK, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
+	if e.k.attnDecodeFP8GQATCSplitK, err = get("attn_decode_fp8_gqa_tc_splitk"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnDecodeFP8GQATCSplitK, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnSplitKReduce, err = get("attn_splitk_reduce"); err != nil {
 		return err
 	}
@@ -871,6 +878,10 @@ func (e *Engine) resolveKernels() error {
 	if e.k.attnDecodeTurbo4Split, err = get("attn_decode_turbo4_splitk"); err != nil {
 		return err
 	}
+	if e.k.attnDecodeTurbo4GQATCSplitK, err = get("attn_decode_turbo4_gqa_tc_splitk"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnDecodeTurbo4GQATCSplitK, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnPrefillF16, err = get("attn_prefill_f16"); err != nil {
 		return err
 	}
