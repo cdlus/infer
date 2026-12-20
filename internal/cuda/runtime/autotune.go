@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 34
+const cudaTunePlanVersion = 35
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -157,6 +157,28 @@ func medianF32(xs []float32) float32 {
 //  2. Stage 1: Analytical hardware-feasibility & Pareto pruning (true hardware limits only)
 //  3. Stage 2: CUDA Hardware Event (cuEventElapsedTime) median micro-tournament on live layers
 //  4. Stage 3: Save discovered CUDATunePlan to disk cache for future runs.
+// peekCachedTunePlan checks if a valid cached CUDATunePlan already exists on disk without mutating e.tunePlan.
+func (e *Engine) peekCachedTunePlan() (CUDATunePlan, bool) {
+	cachePath := e.tunePlanCachePath()
+	if cachePath == "" {
+		return CUDATunePlan{}, false
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return CUDATunePlan{}, false
+	}
+	var cached CUDATunePlan
+	if json.Unmarshal(raw, &cached) == nil &&
+		cached.Version == cudaTunePlanVersion &&
+		cached.SMVersion == e.Info.SMVersion() &&
+		cached.SMCount == e.Info.MultiProcessorCount &&
+		cached.W4CTAsPerSM >= 1 && cached.W4CTAsPerSM <= 3 {
+		cached.FromCache = true
+		return cached, true
+	}
+	return CUDATunePlan{}, false
+}
+
 func (e *Engine) runCombinatorialAutoTune() {
 	e.tunePlan = e.defaultTunePlan()
 	if len(e.layers) == 0 {
@@ -164,19 +186,17 @@ func (e *Engine) runCombinatorialAutoTune() {
 	}
 
 	cachePath := e.tunePlanCachePath()
-	if cachePath != "" {
-		if raw, err := os.ReadFile(cachePath); err == nil {
-			var cached CUDATunePlan
-			if json.Unmarshal(raw, &cached) == nil &&
-				cached.Version == cudaTunePlanVersion &&
-				cached.SMVersion == e.Info.SMVersion() &&
-				cached.SMCount == e.Info.MultiProcessorCount &&
-				cached.W4CTAsPerSM >= 1 && cached.W4CTAsPerSM <= 3 {
-				cached.FromCache = true
-				e.tunePlan = cached
-				return
-			}
+	if cached, ok := e.peekCachedTunePlan(); ok {
+		e.tunePlan = cached
+		return
+	}
+	// Ensure initial VMM KV capacity covers AutoTune's B=1 attention probes (at least 1024 slots).
+	if e.kvVMM {
+		probeSlots := 1024
+		if probeSlots > e.maxSeqLen {
+			probeSlots = e.maxSeqLen
 		}
+		_ = e.ensureKVCapacity(probeSlots)
 	}
 
 	evStart, err := driver.EventCreate(0)
@@ -825,9 +845,16 @@ func (e *Engine) runCombinatorialAutoTune() {
 			}
 		}
 
-		// 2c. B=64 Interleaved Forward+Reverse Full-Model Tournament (cancels boost/thermal drift!)
+		// 2c. B=64 Interleaved Forward+Reverse Cold-DRAM Tournament (re-seed clean dX; full model for GateUp64!)
+		e.launchEmbed(e.tokEmb, e.dToks, e.dX, dim, e.Spec.EmbedScale, 64)
+		e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
+		_ = driver.StreamSynchronize(e.stream)
+		b64Layers := 12
+		if len(e.layers) < b64Layers {
+			b64Layers = len(e.layers)
+		}
 		if qDim%64 == 0 && kvDim%64 == 0 {
-			e.tunePlan.QKV64Mode = competeGraphs(len(e.layers), 2,
+			e.tunePlan.QKV64Mode = competeGraphs(b64Layers, 2,
 				func(l *cudaLayer) { e.launchMatVecW4A8QKV64(l, e.dXFP16, e.dXScale, 64) },
 				func(l *cudaLayer) { e.launchMatVecW4A8QKVReg64(l, e.dXFP16, e.dXScale, 64) },
 				func(l *cudaLayer) {
@@ -901,7 +928,7 @@ func (e *Engine) runCombinatorialAutoTune() {
 				e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
 			})
 			skList = append(skList, 999) // Stream-K sentinel
-			win := skList[competeGraphs(len(e.layers), 2, cands...)]
+			win := skList[competeGraphs(b64Layers, 2, cands...)]
 			if win == 999 {
 				e.tunePlan.UseWoStreamK64 = true
 				e.tunePlan.WoSplitK64 = 2
@@ -934,7 +961,7 @@ func (e *Engine) runCombinatorialAutoTune() {
 				e.launchRMSNormI8(e.dX, l.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
 			})
 			skList = append(skList, 999)
-			win := skList[competeGraphs(len(e.layers), 2, cands...)]
+			win := skList[competeGraphs(b64Layers, 2, cands...)]
 			if win == 999 {
 				e.tunePlan.UseW2StreamK64 = true
 				e.tunePlan.W2SplitK64 = 2
@@ -944,7 +971,7 @@ func (e *Engine) runCombinatorialAutoTune() {
 			}
 		}
 
-		// 2d. Prefill (B=512) Interleaved Tournament
+		// 2d. Prefill (B=512) Interleaved Tournament (compete 64x64 vs 64x128 directly without locking out GateUp128!)
 		if cl.w1.PtrI8 == 0 && MaxPrefillBatch >= 128 {
 			prefillB := uint32(MaxPrefillBatch)
 			for i := 0; i < int(prefillB); i++ {
@@ -955,30 +982,28 @@ func (e *Engine) runCombinatorialAutoTune() {
 			e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, prefillB)
 			_ = driver.StreamSynchronize(e.stream)
 
-			e.tunePlan.UsePrefill128 = competeGraphs(burstLayers, 2,
-				func(l *cudaLayer) { e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, false) },
-				func(l *cudaLayer) { e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, true) },
-			) == 1
-
-			if e.tunePlan.UsePrefill128 && hidden%64 == 0 {
-				e.tunePlan.UsePrefillGateUp128 = competeGraphs(burstLayers, 2,
-					func(l *cudaLayer) {
-						e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, true)
-						e.launchMatVecI8CachedTile(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, prefillB, 3, 1, true)
-					},
-					func(l *cudaLayer) { e.launchMatVecW4A8GateUp128(l, e.dXFP16, e.dXScale, prefillB) },
-				) == 1
-				e.tunePlan.UsePrefillGateUp64 = false
-			} else if !e.tunePlan.UsePrefill128 && hidden%64 == 0 {
-				e.tunePlan.UsePrefillGateUp128 = false
-				e.tunePlan.UsePrefillGateUp64 = competeGraphs(burstLayers, 2,
+			// Compete full 4-way GateUp directly (TC64 unfused, TC128 unfused, GateUp64, GateUp128) so 64x128 is never locked out!
+			if hidden%64 == 0 {
+				winGU := competeGraphs(burstLayers, 2,
 					func(l *cudaLayer) {
 						e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, false)
 						e.launchMatVecI8CachedTile(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, prefillB, 3, 1, false)
 					},
+					func(l *cudaLayer) {
+						e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, true)
+						e.launchMatVecI8CachedTile(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, prefillB, 3, 1, true)
+					},
 					func(l *cudaLayer) { e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, prefillB) },
-				) == 1
+					func(l *cudaLayer) { e.launchMatVecW4A8GateUp128(l, e.dXFP16, e.dXScale, prefillB) },
+				)
+				e.tunePlan.UsePrefill128 = (winGU == 1 || winGU == 3)
+				e.tunePlan.UsePrefillGateUp128 = (winGU == 3)
+				e.tunePlan.UsePrefillGateUp64 = (winGU == 2)
 			} else {
+				e.tunePlan.UsePrefill128 = competeGraphs(burstLayers, 2,
+					func(l *cudaLayer) { e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, false) },
+					func(l *cudaLayer) { e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, true) },
+				) == 1
 				e.tunePlan.UsePrefillGateUp128 = false
 				e.tunePlan.UsePrefillGateUp64 = false
 			}
@@ -1058,12 +1083,28 @@ func (e *Engine) runCombinatorialAutoTune() {
 
 		// 2e. Split-Regime Multi-Seq Decode Attention (B<=16, B=17..32, B=33..64): 3-way competition!
 		//     0 = 8-warp split GQA (.minnctapersm 3) | 1 = Tensor-Core XQA | 2 = 4-warp high-occupancy W4 GQA (.minnctapersm 2)
-		if len(e.layerKVDType) > 0 && e.layerKVDType[0] == kvcache.DTypeF16 && hd == 128 &&
+		if e.kvDType == kvcache.DTypeF16 && len(e.layerKVDType) > 0 && e.layerKVDType[0] == kvcache.DTypeF16 && hd == 128 &&
 			nHeads/nKV >= 4 && e.maxSeqLen >= 2048 {
 			cap8 := uint32(e.maxSeqLen / 8)
-			if cap8 > 512 {
-				cap8 = 512
+			if cap8 > 256 {
+				cap8 = 256
 			}
+			cap32 := uint32(e.maxSeqLen / 32)
+			if cap32 > 64 {
+				cap32 = 64
+			}
+			cap64 := uint32(e.maxSeqLen / 64)
+			if cap64 > 32 {
+				cap64 = 32
+			}
+			needSlots := int(8 * cap8)
+			if int(32*cap32) > needSlots {
+				needSlots = int(32 * cap32)
+			}
+			if int(64*cap64) > needSlots {
+				needSlots = int(64 * cap64)
+			}
+			_ = e.ensureKVCapacity(needSlots)
 			seq8 := uint32(64)
 			if seq8 > cap8 {
 				seq8 = cap8
@@ -1104,10 +1145,6 @@ func (e *Engine) runCombinatorialAutoTune() {
 			e.tunePlan.UseW4AttnDecSmall = (winSmall == 2)
 
 			// Mid concurrency (B=32)
-			cap32 := uint32(e.maxSeqLen / 32)
-			if cap32 > 128 {
-				cap32 = 128
-			}
 			ctrl[1] = int32(cap32 - 1)
 			ctrl[2] = int32(cap32)
 			_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)
@@ -1137,10 +1174,6 @@ func (e *Engine) runCombinatorialAutoTune() {
 			e.tunePlan.UseW4AttnDec = (win == 2)
 
 			// High concurrency (B=64)
-			cap64 := uint32(e.maxSeqLen / 64)
-			if cap64 > 64 {
-				cap64 = 64
-			}
 			ctrl[1] = int32(cap64 - 1)
 			ctrl[2] = int32(cap64)
 			_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)

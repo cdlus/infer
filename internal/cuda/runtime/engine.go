@@ -45,6 +45,7 @@ type Options struct {
 	Seed          uint64        // RNG seed for sampler
 	DisableGraphs bool          // Disable CUDA Graph capture (for debugging/nsys per-kernel profiling)
 	DisableMIPS   bool          // Disable Exact Q4_0_SOA MIPS LM-Head pruning (for A/B exact parity tests)
+	ForceMIPS     bool          // Force Exact Q4_0_SOA MIPS LM-Head even when W4LM-ArgMax is faster (for parity tests)
 	TEAL          float32       // Optional TEAL (ICLR 2025) training-free activation-sparsity RMS threshold (0 = exact dense; e.g. 0.45)
 	TEALMode      string        // TEAL execution path: "auto" (default empirical GPU benchmark), "fused", or "mpk"
 	RSparseRank   int           // Optional R-Sparse (ICLR 2025) low-rank SVD residual rank on top of TEAL (0 = off; e.g. 32)
@@ -74,6 +75,12 @@ func (d cudaDType) isQuant() bool {
 // reading FP32 activations directly (no Q8_1 quantization required during prefill).
 func (d cudaDType) usesFP16TC() bool {
 	return d == dtQ8_0SOA || d == dtQ4_K || d == dtQ6_KA
+}
+
+type vmmKVMapping struct {
+	ptr    driver.DevicePtr
+	size   uint64
+	handle driver.MemAllocHandle
 }
 
 type cudaTensor struct {
@@ -380,7 +387,11 @@ type Engine struct {
 	dMipsHot       driver.DevicePtr // [128] u32 GPU hot-token ring for instant lower-bound seeding
 	useMIPSLM       bool
 	disableMIPS     bool
+	forceMIPS       bool
 	mipsExactMode   uint32 // 0 = Q8_0_SOA, 1 = Q6_KA
+	mipsCoarseBytes uint64
+	mipsErrBytes    uint64
+	cubinFromCache  bool
 	draftVocabLimit int    // VocabTrim (arXiv 2025): optional draft-only LM-head vocab cap (0 = full vocab)
 	dLogits       driver.DevicePtr // [MaxBatchDecode * vocabSize] f32
 	dArgMax    driver.DevicePtr // [MaxBatchDecode] u32
@@ -400,9 +411,15 @@ type Engine struct {
 
 	dKCache          []driver.DevicePtr // [nLayers] KV K cache
 	dVCache          []driver.DevicePtr // [nLayers] KV V cache
-	dKScale          []driver.DevicePtr // [nLayers] FP8 E4M3 per-token-head K scale views (tail of dKCache[l])
-	dVScale          []driver.DevicePtr // [nLayers] FP8 E4M3 per-token-head V scale views (tail of dVCache[l])
+	dKScale          []driver.DevicePtr // [nLayers] FP8 E4M3 per-token-head K scale views
+	dVScale          []driver.DevicePtr // [nLayers] FP8 E4M3 per-token-head V scale views
 	layerKVDType     []kvcache.DType    // [nLayers] per-layer KV dtype (Turbo4 keeps edge layers 0 & N-1 in exact F16!)
+	kvVMM            bool               // True when KV cache uses CUDA VMM grow-on-demand zero-copy virtual memory
+	kvVMMGran        uint64             // Physical VMM allocation granularity (typically 2 MiB)
+	kvVMMReserved    []uint64           // [nLayers] reserved VA size per K and V tensor
+	kvVMMCommitted   []uint64           // [nLayers] currently committed physical bytes per K and V tensor
+	kvVMMHandles     []vmmKVMapping     // All mapped physical VMM chunks for clean Close()
+	kvCommittedSlots int                // Minimum committed token slots across all layers (O(1) hot-path check!)
 	dQuestMin        []driver.DevicePtr // [nLayers] Quest per-32-token page minK [maxPages, kvDim] f16
 	dQuestMax        []driver.DevicePtr // [nLayers] Quest per-32-token page maxK [maxPages, kvDim] f16
 	dQuestScores     driver.DevicePtr   // [nKV * maxPages] f32 scratch page scores
@@ -510,8 +527,15 @@ func (e *Engine) Summary() string {
 			tealTag += fmt.Sprintf(" | AutoTune(%.0fms,ctas=%d)", e.tunePlan.TuneTimeMs, e.tunePlan.W4CTAsPerSM)
 		}
 	}
-	return fmt.Sprintf("CUDA %s | VRAM used %.1f MiB | KV=%s maxSeq=%d | %s%s",
-		e.Info.Summary(), float64(e.totalVRAM)/(1024*1024), e.kvDType, e.maxSeqLen, graphMode, tealTag)
+	if e.cubinFromCache {
+		tealTag += " | CUBIN-Cache"
+	}
+	kvTag := fmt.Sprintf("KV=%s maxSeq=%d", e.kvDType, e.maxSeqLen)
+	if e.kvVMM {
+		kvTag = fmt.Sprintf("KV=%s maxSeq=%d(VMM:%d)", e.kvDType, e.maxSeqLen, e.kvCommittedSlots)
+	}
+	return fmt.Sprintf("CUDA %s | VRAM used %.1f MiB | %s | %s%s",
+		e.Info.Summary(), float64(e.totalVRAM)/(1024*1024), kvTag, graphMode, tealTag)
 }
 
 // SetDraftVocabTrim enables VocabTrim (arXiv 2025) draft-only LM-head vocabulary pruning
@@ -705,6 +729,24 @@ func (e *Engine) Close() {
 	if e.swiftDraftGraph != 0 {
 		driver.GraphDestroy(e.swiftDraftGraph)
 		e.swiftDraftGraph = 0
+	}
+	for _, m := range e.kvVMMHandles {
+		driver.VMMUnmap(m.ptr, m.size)
+		driver.VMMReleasePhysical(m.handle)
+	}
+	e.kvVMMHandles = nil
+	if e.kvVMM {
+		for l := range e.kvVMMReserved {
+			if l < len(e.dKCache) && e.dKCache[l] != 0 {
+				driver.VMMAddressFree(e.dKCache[l], e.kvVMMReserved[l])
+			}
+			if l < len(e.dVCache) && e.dVCache[l] != 0 {
+				driver.VMMAddressFree(e.dVCache[l], e.kvVMMReserved[l])
+			}
+		}
+		e.kvVMMReserved = nil
+		e.kvVMMCommitted = nil
+		e.kvVMM = false
 	}
 	for _, p := range e.allocs {
 		driver.MemFree(p)

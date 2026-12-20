@@ -56,3 +56,17 @@ func EventSynchronize(e Event) error               { return errUnsupported }
 func EventElapsedTime(start, end Event) (float32, error) {
 	return 0, errUnsupported
 }
+func DriverVersion() int                                              { return 0 }
+func SupportsLinkCUBIN() bool                                         { return false }
+func CompilePTXToCUBIN(ptx string) ([]byte, string, error)            { return nil, "", errUnsupported }
+func LoadModuleCUBIN(cubin []byte) (Module, error)                    { return 0, errUnsupported }
+func SupportsVMM(dev Device) bool                                     { return false }
+func VMMGranularity(dev Device) (uint64, error)                       { return 0, errUnsupported }
+func VMMAddressReserve(size, align uint64) (DevicePtr, error)         { return 0, errUnsupported }
+func VMMAddressFree(ptr DevicePtr, size uint64)                       {}
+func VMMCreatePhysical(dev Device, size uint64) (MemAllocHandle, error) { return 0, errUnsupported }
+func VMMReleasePhysical(h MemAllocHandle)                             {}
+func VMMMapAndAllow(dev Device, ptr DevicePtr, size uint64, h MemAllocHandle) error {
+	return errUnsupported
+}
+func VMMUnmap(ptr DevicePtr, size uint64) {}

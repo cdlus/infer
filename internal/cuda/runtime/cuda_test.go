@@ -499,7 +499,7 @@ func TestCUDAMIPSLMHeadExactParity(t *testing.T) {
 	refEng.Close()
 
 	// 2. Exact Q4_0_SOA MIPS LM-Head
-	mipsEng, err := Load(gf, Options{MaxSeqLen: 512})
+	mipsEng, err := Load(gf, Options{MaxSeqLen: 512, ForceMIPS: true})
 	if err != nil {
 		t.Fatalf("load mips cuda: %v", err)
 	}

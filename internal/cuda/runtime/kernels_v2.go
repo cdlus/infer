@@ -36,6 +36,7 @@ func (e *Engine) ForwardSample(token, pos int, temp float32, topK int, topP, min
 	if seqLen > e.maxSeqLen {
 		seqLen = e.maxSeqLen
 	}
+	_ = e.ensureKVCapacity(seqLen)
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = int32(token)
 	ctrl[1] = int32(pos)
@@ -95,6 +96,7 @@ func (e *Engine) ForwardBatchMultiSeqSample(tokens []int, pos, seqCap int, temp 
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(B * seqCap)
 
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = int32(tokens[0])
@@ -267,6 +269,13 @@ func (e *Engine) ForwardBatchRagged(tokens, qIndptr, kvLens, seqSlots []int, seq
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	maxNeed := 0
+	for s := 0; s < numSeqs; s++ {
+		if need := (seqSlots[s] + 1) * seqCap; need > maxNeed {
+			maxNeed = need
+		}
+	}
+	_ = e.ensureKVCapacity(maxNeed)
 
 	// Pack flat tokens, per-token posArr, and ragged metadata (qIndptr, kvLens, seqSlots, tileMap) into pinned buffers.
 	hToks := e.hToks.Int32s()

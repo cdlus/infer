@@ -7,6 +7,7 @@ package driver
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 typedef int32_t CUresult;
 typedef int32_t CUdevice;
@@ -17,7 +18,44 @@ typedef void*   CUstream;
 typedef void*   CUevent;
 typedef void*   CUgraph;
 typedef void*   CUgraphExec;
+typedef void*   CUlinkState;
 typedef uint64_t CUdeviceptr;
+typedef uint64_t CUmemGenericAllocationHandle;
+
+typedef struct {
+    int type;
+    int id;
+} CUmemLocation_min;
+
+typedef struct {
+    int type;
+    int requestedHandleTypes;
+    CUmemLocation_min location;
+    void* win32HandleMetaData;
+    unsigned char compressionType;
+    unsigned char gpuDirectRDMACapable;
+    unsigned short usage;
+    unsigned char reserved[4];
+} CUmemAllocationProp_min;
+
+typedef struct {
+    CUmemLocation_min location;
+    int flags;
+} CUmemAccessDesc_min;
+
+typedef CUresult (*fn_cuDriverGetVersion)(int*);
+typedef CUresult (*fn_cuLinkCreate_v2)(uint32_t, int*, void**, CUlinkState*);
+typedef CUresult (*fn_cuLinkAddData_v2)(CUlinkState, int, void*, size_t, const char*, uint32_t, int*, void**);
+typedef CUresult (*fn_cuLinkComplete)(CUlinkState, void**, size_t*);
+typedef CUresult (*fn_cuLinkDestroy)(CUlinkState);
+typedef CUresult (*fn_cuMemGetAllocationGranularity)(size_t*, const CUmemAllocationProp_min*, int);
+typedef CUresult (*fn_cuMemAddressReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, uint64_t);
+typedef CUresult (*fn_cuMemAddressFree)(CUdeviceptr, size_t);
+typedef CUresult (*fn_cuMemCreate)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp_min*, uint64_t);
+typedef CUresult (*fn_cuMemRelease)(CUmemGenericAllocationHandle);
+typedef CUresult (*fn_cuMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, uint64_t);
+typedef CUresult (*fn_cuMemUnmap)(CUdeviceptr, size_t);
+typedef CUresult (*fn_cuMemSetAccess)(CUdeviceptr, size_t, const CUmemAccessDesc_min*, size_t);
 
 typedef CUresult (*fn_cuInit)(uint32_t);
 typedef CUresult (*fn_cuDeviceGetCount)(int*);
@@ -106,6 +144,19 @@ static fn_cuGraphInstantiate_v2    p_cuGraphInstantiateV2 = NULL;
 static fn_cuGraphLaunch            p_cuGraphLaunch = NULL;
 static fn_cuGraphExecDestroy       p_cuGraphExecDestroy = NULL;
 static fn_cuGraphDestroy           p_cuGraphDestroy = NULL;
+static fn_cuDriverGetVersion       p_cuDriverGetVersion = NULL;
+static fn_cuLinkCreate_v2          p_cuLinkCreate = NULL;
+static fn_cuLinkAddData_v2         p_cuLinkAddData = NULL;
+static fn_cuLinkComplete           p_cuLinkComplete = NULL;
+static fn_cuLinkDestroy            p_cuLinkDestroy = NULL;
+static fn_cuMemGetAllocationGranularity p_cuMemGetAllocationGranularity = NULL;
+static fn_cuMemAddressReserve      p_cuMemAddressReserve = NULL;
+static fn_cuMemAddressFree         p_cuMemAddressFree = NULL;
+static fn_cuMemCreate              p_cuMemCreate = NULL;
+static fn_cuMemRelease             p_cuMemRelease = NULL;
+static fn_cuMemMap                 p_cuMemMap = NULL;
+static fn_cuMemUnmap               p_cuMemUnmap = NULL;
+static fn_cuMemSetAccess           p_cuMemSetAccess = NULL;
 
 static int cuda_load_lib(void) {
     if (g_lib != NULL) return 1;
@@ -158,6 +209,21 @@ static int cuda_load_lib(void) {
     p_cuGraphLaunch = (fn_cuGraphLaunch)dlsym(g_lib, "cuGraphLaunch");
     p_cuGraphExecDestroy = (fn_cuGraphExecDestroy)dlsym(g_lib, "cuGraphExecDestroy");
     p_cuGraphDestroy = (fn_cuGraphDestroy)dlsym(g_lib, "cuGraphDestroy");
+    p_cuDriverGetVersion = (fn_cuDriverGetVersion)dlsym(g_lib, "cuDriverGetVersion");
+    p_cuLinkCreate = (fn_cuLinkCreate_v2)dlsym(g_lib, "cuLinkCreate_v2");
+    if (!p_cuLinkCreate) p_cuLinkCreate = (fn_cuLinkCreate_v2)dlsym(g_lib, "cuLinkCreate");
+    p_cuLinkAddData = (fn_cuLinkAddData_v2)dlsym(g_lib, "cuLinkAddData_v2");
+    if (!p_cuLinkAddData) p_cuLinkAddData = (fn_cuLinkAddData_v2)dlsym(g_lib, "cuLinkAddData");
+    p_cuLinkComplete = (fn_cuLinkComplete)dlsym(g_lib, "cuLinkComplete");
+    p_cuLinkDestroy = (fn_cuLinkDestroy)dlsym(g_lib, "cuLinkDestroy");
+    p_cuMemGetAllocationGranularity = (fn_cuMemGetAllocationGranularity)dlsym(g_lib, "cuMemGetAllocationGranularity");
+    p_cuMemAddressReserve = (fn_cuMemAddressReserve)dlsym(g_lib, "cuMemAddressReserve");
+    p_cuMemAddressFree = (fn_cuMemAddressFree)dlsym(g_lib, "cuMemAddressFree");
+    p_cuMemCreate = (fn_cuMemCreate)dlsym(g_lib, "cuMemCreate");
+    p_cuMemRelease = (fn_cuMemRelease)dlsym(g_lib, "cuMemRelease");
+    p_cuMemMap = (fn_cuMemMap)dlsym(g_lib, "cuMemMap");
+    p_cuMemUnmap = (fn_cuMemUnmap)dlsym(g_lib, "cuMemUnmap");
+    p_cuMemSetAccess = (fn_cuMemSetAccess)dlsym(g_lib, "cuMemSetAccess");
 
     if (!p_cuInit || !p_cuDeviceGetCount || !p_cuLaunchKernel || !p_cuModuleLoadDataEx) {
         dlclose(g_lib);
@@ -232,6 +298,87 @@ static CUresult w_cuGraphInstantiate(CUgraphExec* e, uintptr_t g) {
 static CUresult w_cuGraphLaunch(uintptr_t e, uintptr_t s) { return p_cuGraphLaunch((CUgraphExec)e, (CUstream)s); }
 static CUresult w_cuGraphExecDestroy(uintptr_t e) { return p_cuGraphExecDestroy((CUgraphExec)e); }
 static CUresult w_cuGraphDestroy(uintptr_t g) { return p_cuGraphDestroy((CUgraph)g); }
+static int w_cuDriverGetVersion(void) {
+    int v = 0;
+    if (p_cuDriverGetVersion) p_cuDriverGetVersion(&v);
+    return v;
+}
+static int w_hasLinkCUBIN(void) {
+    return p_cuLinkCreate && p_cuLinkAddData && p_cuLinkComplete && p_cuLinkDestroy;
+}
+static CUresult w_cuModuleLoadCUBIN(CUmodule* m, const void* img) {
+    return p_cuModuleLoadDataEx(m, img, 0, NULL, NULL);
+}
+static CUresult w_cuCompilePTXToCUBIN(const void* ptx, size_t ptxLen, char* errLog, size_t errCap, void** outBuf, size_t* outLen, CUlinkState* outState) {
+    int opts[3] = { 5, 6, 7 }; // ErrorLog, ErrorLogSize, OptLevel
+    void* vals[3] = { (void*)errLog, (void*)(uintptr_t)errCap, (void*)(uintptr_t)4 };
+    CUlinkState st = NULL;
+    CUresult r = p_cuLinkCreate(3, opts, vals, &st);
+    if (r != 0) return r;
+    // CU_JIT_INPUT_PTX = 1
+    r = p_cuLinkAddData(st, 1, (void*)ptx, ptxLen, "infer_mod.ptx", 0, NULL, NULL);
+    if (r != 0) {
+        p_cuLinkDestroy(st);
+        return r;
+    }
+    r = p_cuLinkComplete(st, outBuf, outLen);
+    if (r != 0) {
+        p_cuLinkDestroy(st);
+        return r;
+    }
+    *outState = st;
+    return 0;
+}
+static void w_cuLinkDestroy(CUlinkState st) {
+    if (st && p_cuLinkDestroy) p_cuLinkDestroy(st);
+}
+static int w_hasVMM(void) {
+    return p_cuMemGetAllocationGranularity && p_cuMemAddressReserve && p_cuMemAddressFree &&
+           p_cuMemCreate && p_cuMemRelease && p_cuMemMap && p_cuMemUnmap && p_cuMemSetAccess;
+}
+static CUresult w_vmmGranularity(CUdevice dev, size_t* gran) {
+    CUmemAllocationProp_min prop;
+    memset(&prop, 0, sizeof(prop));
+    prop.type = 1;          // CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = 1; // CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = dev;
+    return p_cuMemGetAllocationGranularity(gran, &prop, 0); // MINIMUM
+}
+static CUresult w_vmmReserve(CUdeviceptr* ptr, size_t size, size_t align) {
+    return p_cuMemAddressReserve(ptr, size, align, 0, 0);
+}
+static CUresult w_vmmFreeAddr(CUdeviceptr ptr, size_t size) {
+    return p_cuMemAddressFree(ptr, size);
+}
+static CUresult w_vmmCreate(CUdevice dev, size_t size, CUmemGenericAllocationHandle* h) {
+    CUmemAllocationProp_min prop;
+    memset(&prop, 0, sizeof(prop));
+    prop.type = 1;
+    prop.location.type = 1;
+    prop.location.id = dev;
+    return p_cuMemCreate(h, size, &prop, 0);
+}
+static CUresult w_vmmRelease(CUmemGenericAllocationHandle h) {
+    return p_cuMemRelease(h);
+}
+static CUresult w_vmmMapAndAllow(CUdevice dev, CUdeviceptr ptr, size_t size, CUmemGenericAllocationHandle h) {
+    CUresult r = p_cuMemMap(ptr, size, 0, h, 0);
+    if (r != 0) return r;
+    CUmemAccessDesc_min desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.location.type = 1;
+    desc.location.id = dev;
+    desc.flags = 3; // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    r = p_cuMemSetAccess(ptr, size, &desc, 1);
+    if (r != 0) {
+        p_cuMemUnmap(ptr, size);
+        return r;
+    }
+    return 0;
+}
+static CUresult w_vmmUnmap(CUdeviceptr ptr, size_t size) {
+    return p_cuMemUnmap(ptr, size);
+}
 */
 import "C"
 
@@ -675,4 +822,119 @@ func EventElapsedTime(start, end Event) (float32, error) {
 		return 0, r
 	}
 	return float32(ms), nil
+}
+
+// DriverVersion returns the CUDA driver version integer (e.g. 12080 for CUDA 12.8, 13000 for 13.0).
+func DriverVersion() int {
+	if err := Init(); err != nil {
+		return 0
+	}
+	return int(C.w_cuDriverGetVersion())
+}
+
+// SupportsLinkCUBIN reports whether the driver exposes cuLink* for persistent CUBIN caching.
+func SupportsLinkCUBIN() bool {
+	return cudaLoaded && C.w_hasLinkCUBIN() != 0
+}
+
+// CompilePTXToCUBIN compiles PTX into a target-native CUBIN via the CUDA Driver Linker API (zero nvcc!).
+func CompilePTXToCUBIN(ptx string) ([]byte, string, error) {
+	if !SupportsLinkCUBIN() {
+		return nil, "", fmt.Errorf("cuda: cuLink API unavailable")
+	}
+	ptxBytes := make([]byte, len(ptx)+1)
+	copy(ptxBytes, ptx)
+	const logSize = 16384
+	errLog := make([]byte, logSize)
+	var outPtr unsafe.Pointer
+	var outLen C.size_t
+	var st C.CUlinkState
+	r := Result(C.w_cuCompilePTXToCUBIN(
+		unsafe.Pointer(&ptxBytes[0]), C.size_t(len(ptxBytes)),
+		(*C.char)(unsafe.Pointer(&errLog[0])), C.size_t(logSize),
+		&outPtr, &outLen, &st,
+	))
+	errStr := cBytesToString(errLog)
+	if r != Success {
+		return nil, errStr, fmt.Errorf("cuda cuLink PTX->CUBIN failed (%w): %s", r, errStr)
+	}
+	defer C.w_cuLinkDestroy(st)
+	cubin := make([]byte, int(outLen))
+	if outLen > 0 {
+		copy(cubin, unsafe.Slice((*byte)(outPtr), int(outLen)))
+	}
+	return cubin, errStr, nil
+}
+
+// LoadModuleCUBIN loads a precompiled CUBIN image directly (~10-20ms, zero PTX JIT!).
+func LoadModuleCUBIN(cubin []byte) (Module, error) {
+	if len(cubin) == 0 {
+		return 0, ErrInvalidImage
+	}
+	var mod C.CUmodule
+	if r := Result(C.w_cuModuleLoadCUBIN(&mod, unsafe.Pointer(&cubin[0]))); r != Success {
+		return 0, r
+	}
+	return Module(uintptr(mod)), nil
+}
+
+// SupportsVMM reports whether both the CUDA driver and device support Virtual Memory Management.
+func SupportsVMM(dev Device) bool {
+	if !cudaLoaded || C.w_hasVMM() == 0 {
+		return false
+	}
+	var v C.int
+	if Result(C.w_cuDeviceGetAttribute(&v, C.int(AttrVirtualMemoryManagement), C.CUdevice(dev))) != Success {
+		return false
+	}
+	return v != 0
+}
+
+func VMMGranularity(dev Device) (uint64, error) {
+	var g C.size_t
+	if r := Result(C.w_vmmGranularity(C.CUdevice(dev), &g)); r != Success {
+		return 0, r
+	}
+	return uint64(g), nil
+}
+
+func VMMAddressReserve(size, align uint64) (DevicePtr, error) {
+	var p C.CUdeviceptr
+	if r := Result(C.w_vmmReserve(&p, C.size_t(size), C.size_t(align))); r != Success {
+		return 0, r
+	}
+	return DevicePtr(p), nil
+}
+
+func VMMAddressFree(ptr DevicePtr, size uint64) {
+	if ptr != 0 && size > 0 {
+		_ = C.w_vmmFreeAddr(C.CUdeviceptr(ptr), C.size_t(size))
+	}
+}
+
+func VMMCreatePhysical(dev Device, size uint64) (MemAllocHandle, error) {
+	var h C.CUmemGenericAllocationHandle
+	if r := Result(C.w_vmmCreate(C.CUdevice(dev), C.size_t(size), &h)); r != Success {
+		return 0, r
+	}
+	return MemAllocHandle(h), nil
+}
+
+func VMMReleasePhysical(h MemAllocHandle) {
+	if h != 0 {
+		_ = C.w_vmmRelease(C.CUmemGenericAllocationHandle(h))
+	}
+}
+
+func VMMMapAndAllow(dev Device, ptr DevicePtr, size uint64, h MemAllocHandle) error {
+	if r := Result(C.w_vmmMapAndAllow(C.CUdevice(dev), C.CUdeviceptr(ptr), C.size_t(size), C.CUmemGenericAllocationHandle(h))); r != Success {
+		return r
+	}
+	return nil
+}
+
+func VMMUnmap(ptr DevicePtr, size uint64) {
+	if ptr != 0 && size > 0 {
+		_ = C.w_vmmUnmap(C.CUdeviceptr(ptr), C.size_t(size))
+	}
 }

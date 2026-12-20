@@ -56,6 +56,19 @@ var (
 	pCuGraphLaunch              *syscall.LazyProc
 	pCuGraphExecDestroy         *syscall.LazyProc
 	pCuGraphDestroy             *syscall.LazyProc
+	pCuDriverGetVersion         *syscall.LazyProc
+	pCuLinkCreate               *syscall.LazyProc
+	pCuLinkAddData              *syscall.LazyProc
+	pCuLinkComplete             *syscall.LazyProc
+	pCuLinkDestroy              *syscall.LazyProc
+	pCuMemGetAllocGranularity   *syscall.LazyProc
+	pCuMemAddressReserve        *syscall.LazyProc
+	pCuMemAddressFree           *syscall.LazyProc
+	pCuMemCreate                *syscall.LazyProc
+	pCuMemRelease               *syscall.LazyProc
+	pCuMemMap                   *syscall.LazyProc
+	pCuMemUnmap                 *syscall.LazyProc
+	pCuMemSetAccess             *syscall.LazyProc
 )
 
 // Init dynamically loads nvcuda.dll (pure Go, CGO_ENABLED=0) and initializes CUDA.
@@ -106,6 +119,19 @@ func Init() error {
 		pCuGraphLaunch = nvcuda.NewProc("cuGraphLaunch")
 		pCuGraphExecDestroy = nvcuda.NewProc("cuGraphExecDestroy")
 		pCuGraphDestroy = nvcuda.NewProc("cuGraphDestroy")
+		pCuDriverGetVersion = nvcuda.NewProc("cuDriverGetVersion")
+		pCuLinkCreate = nvcuda.NewProc("cuLinkCreate_v2")
+		pCuLinkAddData = nvcuda.NewProc("cuLinkAddData_v2")
+		pCuLinkComplete = nvcuda.NewProc("cuLinkComplete")
+		pCuLinkDestroy = nvcuda.NewProc("cuLinkDestroy")
+		pCuMemGetAllocGranularity = nvcuda.NewProc("cuMemGetAllocationGranularity")
+		pCuMemAddressReserve = nvcuda.NewProc("cuMemAddressReserve")
+		pCuMemAddressFree = nvcuda.NewProc("cuMemAddressFree")
+		pCuMemCreate = nvcuda.NewProc("cuMemCreate")
+		pCuMemRelease = nvcuda.NewProc("cuMemRelease")
+		pCuMemMap = nvcuda.NewProc("cuMemMap")
+		pCuMemUnmap = nvcuda.NewProc("cuMemUnmap")
+		pCuMemSetAccess = nvcuda.NewProc("cuMemSetAccess")
 
 		r, _, _ := pCuInit.Call(0)
 		if res := Result(r); res != Success {
@@ -552,4 +578,157 @@ func EventElapsedTime(start, end Event) (float32, error) {
 		return 0, res
 	}
 	return ms, nil
+}
+
+func DriverVersion() int {
+	if err := Init(); err != nil || pCuDriverGetVersion.Find() != nil {
+		return 0
+	}
+	var v int32
+	_, _, _ = pCuDriverGetVersion.Call(uintptr(unsafe.Pointer(&v)))
+	return int(v)
+}
+
+func SupportsLinkCUBIN() bool {
+	return winLoaded &&
+		pCuLinkCreate.Find() == nil && pCuLinkAddData.Find() == nil &&
+		pCuLinkComplete.Find() == nil && pCuLinkDestroy.Find() == nil
+}
+
+func CompilePTXToCUBIN(ptx string) ([]byte, string, error) {
+	if !SupportsLinkCUBIN() {
+		return nil, "", fmt.Errorf("cuda: cuLink API unavailable")
+	}
+	ptxBytes := make([]byte, len(ptx)+1)
+	copy(ptxBytes, ptx)
+	const logSize = 16384
+	errLog := make([]byte, logSize)
+	opts := [3]int32{JitErrorLogBuffer, JitErrorLogBufferSizeB, JitOptimizationLevel}
+	vals := [3]uintptr{uintptr(unsafe.Pointer(&errLog[0])), uintptr(logSize), 4}
+	var st uintptr
+	r, _, _ := pCuLinkCreate.Call(3, uintptr(unsafe.Pointer(&opts[0])), uintptr(unsafe.Pointer(&vals[0])), uintptr(unsafe.Pointer(&st)))
+	if res := Result(r); res != Success {
+		return nil, cBytesToString(errLog), fmt.Errorf("cuda cuLinkCreate failed: %w", res)
+	}
+	defer pCuLinkDestroy.Call(st)
+	name := append([]byte("infer_mod.ptx"), 0)
+	r, _, _ = pCuLinkAddData.Call(st, 1, uintptr(unsafe.Pointer(&ptxBytes[0])), uintptr(len(ptxBytes)), uintptr(unsafe.Pointer(&name[0])), 0, 0, 0)
+	if res := Result(r); res != Success {
+		return nil, cBytesToString(errLog), fmt.Errorf("cuda cuLinkAddData failed (%w): %s", res, cBytesToString(errLog))
+	}
+	var outPtr unsafe.Pointer
+	var outLen uintptr
+	r, _, _ = pCuLinkComplete.Call(st, uintptr(unsafe.Pointer(&outPtr)), uintptr(unsafe.Pointer(&outLen)))
+	if res := Result(r); res != Success {
+		return nil, cBytesToString(errLog), fmt.Errorf("cuda cuLinkComplete failed (%w): %s", res, cBytesToString(errLog))
+	}
+	cubin := make([]byte, int(outLen))
+	if outLen > 0 {
+		copy(cubin, unsafe.Slice((*byte)(outPtr), int(outLen)))
+	}
+	return cubin, cBytesToString(errLog), nil
+}
+
+func LoadModuleCUBIN(cubin []byte) (Module, error) {
+	if len(cubin) == 0 {
+		return 0, ErrInvalidImage
+	}
+	var mod uintptr
+	r, _, _ := pCuModuleLoadDataEx.Call(uintptr(unsafe.Pointer(&mod)), uintptr(unsafe.Pointer(&cubin[0])), 0, 0, 0)
+	if res := Result(r); res != Success {
+		return 0, res
+	}
+	return Module(mod), nil
+}
+
+type winMemLocation struct {
+	Type int32
+	ID   int32
+}
+
+type winMemAllocProp struct {
+	Type                 int32
+	RequestedHandleTypes int32
+	Location             winMemLocation
+	Win32HandleMetaData  uintptr
+	AllocFlags           [8]byte
+}
+
+type winMemAccessDesc struct {
+	Location winMemLocation
+	Flags    int32
+}
+
+func SupportsVMM(dev Device) bool {
+	if !winLoaded ||
+		pCuMemGetAllocGranularity.Find() != nil || pCuMemAddressReserve.Find() != nil ||
+		pCuMemAddressFree.Find() != nil || pCuMemCreate.Find() != nil ||
+		pCuMemRelease.Find() != nil || pCuMemMap.Find() != nil ||
+		pCuMemUnmap.Find() != nil || pCuMemSetAccess.Find() != nil {
+		return false
+	}
+	var v int32
+	r, _, _ := pCuDeviceGetAttribute.Call(uintptr(unsafe.Pointer(&v)), uintptr(AttrVirtualMemoryManagement), uintptr(dev))
+	return Result(r) == Success && v != 0
+}
+
+func VMMGranularity(dev Device) (uint64, error) {
+	prop := winMemAllocProp{Type: 1, Location: winMemLocation{Type: 1, ID: int32(dev)}}
+	var g uintptr
+	r, _, _ := pCuMemGetAllocGranularity.Call(uintptr(unsafe.Pointer(&g)), uintptr(unsafe.Pointer(&prop)), 0)
+	if res := Result(r); res != Success {
+		return 0, res
+	}
+	return uint64(g), nil
+}
+
+func VMMAddressReserve(size, align uint64) (DevicePtr, error) {
+	var p uint64
+	r, _, _ := pCuMemAddressReserve.Call(uintptr(unsafe.Pointer(&p)), uintptr(size), uintptr(align), 0, 0)
+	if res := Result(r); res != Success {
+		return 0, res
+	}
+	return DevicePtr(p), nil
+}
+
+func VMMAddressFree(ptr DevicePtr, size uint64) {
+	if ptr != 0 && size > 0 {
+		_, _, _ = pCuMemAddressFree.Call(uintptr(ptr), uintptr(size))
+	}
+}
+
+func VMMCreatePhysical(dev Device, size uint64) (MemAllocHandle, error) {
+	prop := winMemAllocProp{Type: 1, Location: winMemLocation{Type: 1, ID: int32(dev)}}
+	var h uint64
+	r, _, _ := pCuMemCreate.Call(uintptr(unsafe.Pointer(&h)), uintptr(size), uintptr(unsafe.Pointer(&prop)), 0)
+	if res := Result(r); res != Success {
+		return 0, res
+	}
+	return MemAllocHandle(h), nil
+}
+
+func VMMReleasePhysical(h MemAllocHandle) {
+	if h != 0 {
+		_, _, _ = pCuMemRelease.Call(uintptr(h))
+	}
+}
+
+func VMMMapAndAllow(dev Device, ptr DevicePtr, size uint64, h MemAllocHandle) error {
+	r, _, _ := pCuMemMap.Call(uintptr(ptr), uintptr(size), 0, uintptr(h), 0)
+	if res := Result(r); res != Success {
+		return res
+	}
+	desc := winMemAccessDesc{Location: winMemLocation{Type: 1, ID: int32(dev)}, Flags: 3}
+	r, _, _ = pCuMemSetAccess.Call(uintptr(ptr), uintptr(size), uintptr(unsafe.Pointer(&desc)), 1)
+	if res := Result(r); res != Success {
+		_, _, _ = pCuMemUnmap.Call(uintptr(ptr), uintptr(size))
+		return res
+	}
+	return nil
+}
+
+func VMMUnmap(ptr DevicePtr, size uint64) {
+	if ptr != 0 && size > 0 {
+		_, _, _ = pCuMemUnmap.Call(uintptr(ptr), uintptr(size))
+	}
 }

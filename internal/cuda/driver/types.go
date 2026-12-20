@@ -72,9 +72,10 @@ type (
 	Function  uintptr
 	Stream    uintptr
 	Event     uintptr
-	DevicePtr uint64
-	Graph     uintptr
-	GraphExec uintptr
+	DevicePtr      uint64
+	Graph          uintptr
+	GraphExec      uintptr
+	MemAllocHandle uint64
 )
 
 // CUdevice_attribute constants (stable across CUDA 10–13).
@@ -89,6 +90,7 @@ const (
 	AttrComputeCapabilityMajor   = 75
 	AttrComputeCapabilityMinor   = 76
 	AttrMaxSharedMemPerBlockOpt  = 97
+	AttrVirtualMemoryManagement  = 102
 )
 
 // CUjit_option constants for cuModuleLoadDataEx.

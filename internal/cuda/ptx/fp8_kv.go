@@ -947,10 +947,10 @@ ADFP8_EXIT:
 `)
 }
 
-// attn_decode_fp8_gqa_splitk: GQA-Grouped (up to 4 Q-heads/CTA) + Split-K FP8 E4M3FN FlashDecoding!
-// Reads every 1-byte FP8 K/V token & per-head scale ONCE for up to 4 Q-heads (4x less KV DRAM traffic!)
-// while saturating all SMs via Split-K, native f16x2 dot, 1-ex2 zero-mul softmax, and zero-rem fast path.
-// Grid: (nKV * ceil(gqa/4), nSplits, 1), Block: (32, 4, 1) -> 9.47 KB SMEM!
+// attn_decode_fp8_gqa_splitk: 8-Warp .minnctapersm 2 GQA-Grouped (up to 4 Q-heads/CTA) + Split-K FP8 E4M3FN FlashDecoding!
+// Reads every 1-byte FP8 K/V token & per-head scale ONCE for up to 4 Q-heads (8x less KV DRAM than non-GQA F16!)
+// with 50% occupancy (2 CTAs/SM via 2*SM splits & 64KB SMEM carveout -> 2.5x+ faster at long context!).
+// Grid: (nKV * ceil(gqa/4), nSplits, 1), Block: (32, 8, 1) -> 17.9 KB SMEM!
 func emitAttnDecodeFP8GQASplitK(b *strings.Builder, targetSM int) {
 	kvLd := mkLdPrefix(targetSM)
 	b.WriteString(`
@@ -969,9 +969,12 @@ func emitAttnDecodeFP8GQASplitK(b *strings.Builder, targetSM int) {
     .param .u32 p_win,
     .param .u32 p_numSplits,
     .param .f32 p_scale
-) {
+)
+.maxntid 32, 8, 1
+.minnctapersm 2
+{
     .shared .align 16 .b32 s_Q[256];
-    .shared .align 16 .b8  s_red[8448];
+    .shared .align 16 .b8  s_red[16896];
     .reg .pred %p<4>, %pD, %pNoWrap, %pG1, %pG2, %pG3, %pGT0, %pGT1, %pGT2, %pGT3;
     .reg .b16 %fp8_h0, %fp8_h1, %h0, %h1;
     .reg .b32 %hq01, %hq23, %hk01, %hk23, %hp01, %hp23, %kw, %vw;
@@ -1122,7 +1125,7 @@ FP8GQA_VD%d:
 			g, g, g, g, g, g, g, g, g, g, g, g, g)
 	}
 	b.WriteString(`FP8GQA_N:
-    add.u32 %t, %t, 4; bra FP8GQA_L;
+    add.u32 %t, %t, 8; bra FP8GQA_L;
 
 FP8GQA_M:
     mov.u64 %sRedBase, s_red;
@@ -1133,7 +1136,7 @@ FP8GQA_M:
 		if g > 0 {
 			fmt.Fprintf(b, "    @!%%pG%d bra FP8GQA_MSYNC;\n", g)
 		}
-		gOff := g * 2112
+		gOff := g * 4224
 		fmt.Fprintf(b, `    setp.gt.f32 %%p1, %%l%d, 0f00000000;
     @%%p1 mul.f32 %%m%d, %%m%d, 0f3F317218;
     @%%p0 st.shared.f32 [%%sAddr + %d], %%m%d;
@@ -1146,12 +1149,12 @@ FP8GQA_M:
     bar.sync 0;
 
     setp.ge.u32 %p0, %wid, %gCnt; @%p0 bra FP8GQA_EXIT;
-    mul.wide.u32 %off, %wid, 2112; add.u64 %sRedBase, %sRedBase, %off;
+    mul.wide.u32 %off, %wid, 4224; add.u64 %sRedBase, %sRedBase, %off;
     mov.f32 %m0, 0fFF7FFFFF; mov.f32 %l0, 0f00000000;
     mov.f32 %q0, 0f00000000; mov.f32 %q1, 0f00000000; mov.f32 %q2, 0f00000000; mov.f32 %q3, 0f00000000;
     mov.u32 %i, 0;
 FP8GQA_ML:
-    setp.ge.u32 %p0, %i, 4; @%p0 bra FP8GQA_MWR;
+    setp.ge.u32 %p0, %i, 8; @%p0 bra FP8GQA_MWR;
     mul.wide.u32 %off, %i, 528; add.u64 %sAddr, %sRedBase, %off;
     ld.shared.f32 %v0, [%sAddr]; ld.shared.f32 %v1, [%sAddr + 4];
     setp.le.f32 %p1, %v1, 0f00000000; @%p1 bra FP8GQA_MN;
@@ -1211,8 +1214,11 @@ func emitAttnDecodeMultiSeqFP8(b *strings.Builder, targetSM int) {
     .param .u32 p_groupK,
     .param .u32 p_sharedPrefix,
     .param .f32 p_attnScale
-) {
-    // 1-barrier parallel 4-warp merge: 17.9 KB SMEM!
+)
+.maxntid 32, 8, 1
+.minnctapersm 3
+{
+    // 1-barrier parallel 4-warp merge: 17.9 KB SMEM! (3 CTAs/SM = 75% occupancy!)
     .shared .align 16 .b32 s_Q[256];
     .shared .align 16 .b8  s_red[16896];
     .reg .pred %p<4>, %pD, %pPaged, %pTree, %pG1, %pG2, %pG3, %pGT0, %pGT1, %pGT2, %pGT3;

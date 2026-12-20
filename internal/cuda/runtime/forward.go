@@ -26,6 +26,7 @@ func (e *Engine) ForwardSkip(token int, pos int, skipMask uint64) []float32 {
 	if seqLen > e.maxSeqLen {
 		seqLen = e.maxSeqLen
 	}
+	_ = e.ensureKVCapacity(seqLen)
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = int32(token)
 	ctrl[1] = int32(pos)
@@ -81,6 +82,7 @@ func (e *Engine) ForwardGreedySkip(token int, pos int, skipMask uint64) int {
 	if seqLen > e.maxSeqLen {
 		seqLen = e.maxSeqLen
 	}
+	_ = e.ensureKVCapacity(seqLen)
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = int32(token)
 	ctrl[1] = int32(pos)
@@ -198,6 +200,7 @@ func (e *Engine) DraftBurstGreedy(startTok, startPos, k int, dst []int) {
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(startPos + k)
 
 	if e.useGraphs && startPos >= 0 && startPos+k <= e.maxSeqLen {
 		if e.draftGraphExecs[k] == 0 {
@@ -251,6 +254,7 @@ func (e *Engine) DraftBurstSkipGreedy(startTok, startPos, k int, skipMask uint64
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(startPos + k)
 
 	if e.useGraphs && startPos >= 0 && startPos+k <= e.maxSeqLen {
 		if e.swiftDraftGraphExec == 0 || e.swiftDraftMask != skipMask || e.swiftDraftK != k {
@@ -333,6 +337,7 @@ func (e *Engine) DecodeGreedyBurst(startTok int, startPos int, maxSteps int, sto
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(startPos + maxSteps)
 
 	tok := startTok
 	pos := startPos
@@ -423,6 +428,7 @@ func (e *Engine) Prefill(tokens []int, startPos int) []float32 {
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(startPos + len(tokens))
 
 	n := len(tokens)
 	hToks := e.hToks.Int32s()
@@ -498,6 +504,7 @@ func (e *Engine) VerifyBatchGreedy(tokens []int, startPos int, outNext []int) {
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(startPos + B)
 
 	canGraph := e.useGraphs && e.useI8Prefill && e.Spec.HeadDim <= 128 &&
 		e.Spec.AttnSoftCap == 0 && e.questBudgetPages == 0 &&
@@ -630,6 +637,13 @@ func (e *Engine) VerifyBatchTreeGreedy(tokens, ropePos, kvSlots []int, treeBase,
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	maxSlot := totalSeqLen
+	for i := 0; i < B; i++ {
+		if kvSlots[i]+1 > maxSlot {
+			maxSlot = kvSlots[i] + 1
+		}
+	}
+	_ = e.ensureKVCapacity(maxSlot)
 
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = 0
@@ -711,6 +725,13 @@ func (e *Engine) DraftTreeStepTop2Margin(tokens, ropePos, kvSlots []int, treeBas
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	maxSlot := totalSeqLen
+	for i := 0; i < B; i++ {
+		if kvSlots[i]+1 > maxSlot {
+			maxSlot = kvSlots[i] + 1
+		}
+	}
+	_ = e.ensureKVCapacity(maxSlot)
 
 	ctrl := e.hCtrl.Int32s()
 	ctrl[0] = 0
@@ -855,6 +876,7 @@ func (e *Engine) ForwardBatchMultiSeqGreedy(tokens []int, pos int, seqCap int, o
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(B * seqCap)
 
 	seqLen := pos + 1
 	if seqLen > seqCap {
@@ -951,6 +973,7 @@ func (e *Engine) ForwardBatchMultiSeqVerifyGreedy(tokens, posArr, seqLens []int,
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(e.ctx)
+	_ = e.ensureKVCapacity(B * seqCap)
 
 	hToks := e.hToks.Int32s()
 	hPos := e.hPosArr.Int32s()
@@ -2230,6 +2253,9 @@ func (e *Engine) launchCastF32ToF16(in, out driver.DevicePtr, N uint32) {
 }
 
 func (e *Engine) dequantToFP16(w cudaTensor) driver.DevicePtr {
+	if w.DType != dtF16 && e.dWFP16 == 0 && e.maxWFP16Elems > 0 {
+		e.dWFP16, _ = e.allocVRAM(uint64(e.maxWFP16Elems * 2))
+	}
 	switch w.DType {
 	case dtF16:
 		return w.Ptr
@@ -2894,7 +2920,7 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 			gTiles := (gqa + 3) / 4
 			gqaSplits := uint32(AttnSplitK)
 			if sm := uint32(e.Info.MultiProcessorCount); sm > 0 && nKV*gTiles > 0 {
-				s := (sm + nKV*gTiles - 1) / (nKV * gTiles)
+				s := (2*sm + nKV*gTiles - 1) / (nKV * gTiles)
 				if s < 4 {
 					s = 4
 				}
@@ -2916,7 +2942,7 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 			e.setU32(11, win)
 			e.setU32(12, gqaSplits)
 			e.setF32(13, scale)
-			e.launch(e.k.attnDecodeFP8GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 14)
+			e.launch(e.k.attnDecodeFP8GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 8, 1, 14)
 
 			e.launchAttnSplitKReduceOut(out, outI8, outScale, nQ, hd, gqaSplits)
 			return
