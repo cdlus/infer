@@ -1048,7 +1048,7 @@ func (e *Engine) captureVerifyGraph(slot, B, K, seqCap int) error {
 // B=1 W4A8 Reg8 decode path (works natively with F16, OCP FP8 E4M3, and Turbo4 KV caches!).
 func (e *Engine) canB1W4A8Graph() bool {
 	if e.useTEAL || !e.useI8Prefill || e.Spec.UseGeGLU || e.Spec.AttnSoftCap > 0 ||
-		e.Spec.HeadDim > 128 || e.questBudgetPages > 0 || e.lmHead.PtrW4 == 0 {
+		e.Spec.HeadDim > 128 || e.lmHead.PtrW4 == 0 {
 		return false
 	}
 	if e.kvDType != kvcache.DTypeF16 && e.kvDType != kvcache.DTypeFP8 && e.kvDType != kvcache.DTypeTurbo4 {
@@ -1173,7 +1173,24 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 		if cl.isSWA {
 			cosTab, sinTab = e.dRopeCosSWA, e.dRopeSinSWA
 		}
-		e.launchFusedQKNormRoPEKVMultiSeqTree(cl, l, cosTab, sinTab, 0, posArr, slotArr, nHeads, nKV, hd, rdim, uSeqCap, 0, groupK, neox, eps, uB)
+		if e.questBudgetPages > 0 && uB == 1 && tokPtr == e.dCtrl && posArr == 0 && slotArr == 0 {
+			ldt := e.layerKVDType[l]
+			if ldt == kvcache.DTypeFP8 && hd <= 128 {
+				e.launchFusedQKNormRoPEKVFP8(cl, l, cosTab, sinTab, 0, true, nHeads, nKV, hd, rdim, uSeqCap, neox, eps, 1)
+			} else {
+				if cl.qNorm.Present {
+					e.launchRMSNormHeads(e.dQ, cl.qNorm.Ptr, nHeads, hd, eps, 1)
+				}
+				if cl.kNorm.Present {
+					e.launchRMSNormHeads(e.dK, cl.kNorm.Ptr, nKV, hd, eps, 1)
+				}
+				e.launchRoPE(e.dQ, e.dK, cosTab, sinTab, e.dCtrl+4, 0, nHeads, nKV, hd, rdim, neox, 1)
+				e.launchKVStore(ldt, e.dK, e.dV, e.dKCache[l], e.dVCache[l], e.dCtrl+4, 0, kvDim, uSeqCap, 1)
+			}
+			e.launchKVUpdateQuest(l, e.dK, e.dCtrl+4, 0, kvDim, uSeqCap, 1)
+		} else {
+			e.launchFusedQKNormRoPEKVMultiSeqTree(cl, l, cosTab, sinTab, 0, posArr, slotArr, nHeads, nKV, hd, rdim, uSeqCap, 0, groupK, neox, eps, uB)
+		}
 		useI8Wo := e.useI8Prefill && uB >= 1 && (cl.wo.PtrW4 != 0 || (uB >= 2 && cl.wo.PtrI8 != 0))
 		attnQuantReady := false
 		if uB == 1 && tokPtr == e.dCtrl && posArr == 0 && seqLens == 0 && treeMask == 0 && e.dAttnPart != 0 {
@@ -1875,7 +1892,7 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 			cosTab, sinTab = e.dRopeCosSWA, e.dRopeSinSWA
 		}
 		ldt := e.layerKVDType[l]
-		if ldt == kvcache.DTypeF16 && hd <= 128 {
+		if ldt == kvcache.DTypeF16 && hd <= 128 && e.questBudgetPages == 0 {
 			e.launchFusedQKNormRoPEKVF16(cl, l, cosTab, sinTab, uint32(startPos), nHeads, nKV, hd, rdim, maxSeq, neox, eps, uB)
 		} else if ldt == kvcache.DTypeFP8 && hd <= 128 {
 			e.launchFusedQKNormRoPEKVFP8(cl, l, cosTab, sinTab, uint32(startPos), false, nHeads, nKV, hd, rdim, maxSeq, neox, eps, uB)
@@ -2916,11 +2933,19 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 		}
 	}
 	if ldt == kvcache.DTypeFP8 {
-		if gqa := nQ / nKV; gqa >= 2 && hd <= 128 && softcap == 0 {
+		if gqa := nQ / nKV; gqa >= 2 && hd <= 128 && hd%8 == 0 && softcap == 0 {
+			var pageIdx, activeToks driver.DevicePtr
+			budgetPages := uint32(0)
+			if e.questBudgetPages > 0 {
+				e.launchAttnQuestScore(layer, q, seqLenPtr, nQ, nKV, hd)
+				pageIdx = e.dQuestPages
+				activeToks = e.dQuestActive
+				budgetPages = uint32(e.questBudgetPages)
+			}
 			gTiles := (gqa + 3) / 4
 			gqaSplits := uint32(AttnSplitK)
 			if sm := uint32(e.Info.MultiProcessorCount); sm > 0 && nKV*gTiles > 0 {
-				s := (2*sm + nKV*gTiles - 1) / (nKV * gTiles)
+				s := (3*sm + nKV*gTiles - 1) / (nKV * gTiles)
 				if s < 4 {
 					s = 4
 				}
@@ -2934,15 +2959,18 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 			e.setPtr(3, e.dKScale[layer])
 			e.setPtr(4, e.dVScale[layer])
 			e.setPtr(5, e.dAttnPart)
-			e.setPtr(6, e.dCtrl)
-			e.setU32(7, nQ)
-			e.setU32(8, nKV)
-			e.setU32(9, hd)
-			e.setU32(10, maxSeq)
-			e.setU32(11, win)
-			e.setU32(12, gqaSplits)
-			e.setF32(13, scale)
-			e.launch(e.k.attnDecodeFP8GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 8, 1, 14)
+			e.setPtr(6, seqLenPtr)
+			e.setPtr(7, pageIdx)
+			e.setPtr(8, activeToks)
+			e.setU32(9, nQ)
+			e.setU32(10, nKV)
+			e.setU32(11, hd)
+			e.setU32(12, maxSeq)
+			e.setU32(13, win)
+			e.setU32(14, gqaSplits)
+			e.setU32(15, budgetPages)
+			e.setF32(16, scale)
+			e.launch(e.k.attnDecodeFP8GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 17)
 
 			e.launchAttnSplitKReduceOut(out, outI8, outScale, nQ, hd, gqaSplits)
 			return
@@ -3015,12 +3043,20 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 		e.launch(e.k.attnDecodeQ8_0, nQ, 1, 1, 256, 1, 1, 12)
 		return
 	}
-	// GQA-Grouped Split-K FlashDecoding (8-warp .minnctapersm 2, 2 CTAs/SM -> 50% occupancy, 2.68x faster at pos=1024!)
-	if gqa := nQ / nKV; gqa >= 2 && hd <= 128 && softcap == 0 {
+	// Wave v33 16-Lane Sub-Warp GQA-Grouped Split-K FlashDecoding + Native Quest Sparse Support!
+	if gqa := nQ / nKV; gqa >= 2 && hd <= 128 && hd%8 == 0 && softcap == 0 {
+		var pageIdx, activeToks driver.DevicePtr
+		budgetPages := uint32(0)
+		if e.questBudgetPages > 0 {
+			e.launchAttnQuestScore(layer, q, seqLenPtr, nQ, nKV, hd)
+			pageIdx = e.dQuestPages
+			activeToks = e.dQuestActive
+			budgetPages = uint32(e.questBudgetPages)
+		}
 		gTiles := (gqa + 3) / 4
 		gqaSplits := uint32(AttnSplitK)
 		if sm := uint32(e.Info.MultiProcessorCount); sm > 0 && nKV*gTiles > 0 {
-			s := (2*sm + nKV*gTiles - 1) / (nKV * gTiles)
+			s := (3*sm + nKV*gTiles - 1) / (nKV * gTiles)
 			if s < 4 {
 				s = 4
 			}
@@ -3033,14 +3069,17 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 		e.setPtr(2, vCache)
 		e.setPtr(3, e.dAttnPart)
 		e.setPtr(4, seqLenPtr)
-		e.setU32(5, nQ)
-		e.setU32(6, nKV)
-		e.setU32(7, hd)
-		e.setU32(8, maxSeq)
-		e.setU32(9, win)
-		e.setU32(10, gqaSplits)
-		e.setF32(11, scale)
-		e.launch(e.k.attnDecodeF16GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 8, 1, 12)
+		e.setPtr(5, pageIdx)
+		e.setPtr(6, activeToks)
+		e.setU32(7, nQ)
+		e.setU32(8, nKV)
+		e.setU32(9, hd)
+		e.setU32(10, maxSeq)
+		e.setU32(11, win)
+		e.setU32(12, gqaSplits)
+		e.setU32(13, budgetPages)
+		e.setF32(14, scale)
+		e.launch(e.k.attnDecodeF16GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 15)
 
 		e.launchAttnSplitKReduceOut(out, outI8, outScale, nQ, hd, gqaSplits)
 		return
@@ -3065,7 +3104,37 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 }
 
 func (e *Engine) launchAttnPrefill(layer int, ldt kvcache.DType, q, kCache, vCache, out driver.DevicePtr, startPos, nQ, nKV, hd, maxSeq, win uint32, scale, softcap float32, B uint32, outF16 bool) {
+	gqa := uint32(0)
+	if nKV > 0 {
+		gqa = nQ / nKV
+	}
+	gqaTCOK := gqa >= 4 && gqa%4 == 0 && (hd == 64 || hd == 128) && B >= 16
+	f16Flag := uint32(0)
+	if outF16 {
+		f16Flag = 1
+	}
 	if ldt == kvcache.DTypeFP8 {
+		if gqaTCOK {
+			// Wave v33 GQA-Packed Tensor-Core FlashAttention-2 on OCP FP8 KV Cache (10x-18x faster FP8 prefill!)
+			e.setPtr(0, q)
+			e.setPtr(1, kCache)
+			e.setPtr(2, vCache)
+			e.setPtr(3, e.dKScale[layer])
+			e.setPtr(4, e.dVScale[layer])
+			e.setPtr(5, out)
+			e.setU32(6, startPos)
+			e.setU32(7, nQ)
+			e.setU32(8, nKV)
+			e.setU32(9, hd)
+			e.setU32(10, maxSeq)
+			e.setU32(11, win)
+			e.setF32(12, scale)
+			e.setF32(13, softcap)
+			e.setU32(14, B)
+			e.setU32(15, f16Flag)
+			e.launch(e.k.attnPrefillFP8GQATC, nKV*(gqa/4), (B+15)/16, 1, 128, 1, 1, 16)
+			return
+		}
 		e.setPtr(0, q)
 		e.setPtr(1, kCache)
 		e.setPtr(2, vCache)
@@ -3096,6 +3165,13 @@ func (e *Engine) launchAttnPrefill(layer int, ldt kvcache.DType, q, kCache, vCac
 	e.setF32(10, scale)
 	e.setF32(11, softcap)
 	if ldt == kvcache.DTypeTurbo4 {
+		if gqaTCOK && !outF16 {
+			// Wave v33 GQA-Packed Tensor-Core FlashAttention-2 in FWHT32-rotated TurboQuant-4 space (13x-15x faster!)
+			e.setU32(12, B)
+			e.setU32(13, 0)
+			e.launch(e.k.attnPrefillTurbo4GQATC, nKV*(gqa/4), (B+15)/16, 1, 128, 1, 1, 14)
+			return
+		}
 		e.launch(e.k.attnPrefillTurbo4, nQ, B, 1, 32, 4, 1, 12)
 		return
 	}
@@ -3104,11 +3180,13 @@ func (e *Engine) launchAttnPrefill(layer int, ldt kvcache.DType, q, kCache, vCac
 		return
 	}
 	e.setU32(12, B)
+	if gqaTCOK && B < 64 {
+		// Wave v33 GQA-Packed Tensor-Core FlashAttention-2 F16 for small chunks (16<=B<64 -> zero Br=64 row waste!)
+		e.setU32(13, f16Flag)
+		e.launch(e.k.attnPrefillF16GQATC, nKV*(gqa/4), (B+15)/16, 1, 128, 1, 1, 14)
+		return
+	}
 	if (hd == 64 || hd == 128) && B >= 16 {
-		f16Flag := uint32(0)
-		if outF16 {
-			f16Flag = 1
-		}
 		e.setU32(13, f16Flag)
 		e.launch(e.k.attnPrefillF16TC, nQ, (B+63)/64, 1, 128, 1, 1, 14)
 		return

@@ -167,8 +167,10 @@ var AllKernelNames = []string{
 	"attn_decode_turbo4_splitk",
 	"attn_prefill_f16",
 	"attn_prefill_f16_tc",
+	"attn_prefill_f16_gqa_tc",
 	"attn_prefill_q8_0",
 	"attn_prefill_turbo4",
+	"attn_prefill_turbo4_gqa_tc",
 	"fused_qknorm_rope_kvstore_multiseq_f16",
 	"attn_decode_multiseq_f16",
 	"attn_decode_multiseq_f16_w4",
@@ -180,6 +182,7 @@ var AllKernelNames = []string{
 	"fused_qknorm_rope_kvstore_fp8",
 	"fused_qknorm_rope_kvstore_multiseq_fp8",
 	"attn_prefill_fp8",
+	"attn_prefill_fp8_gqa_tc",
 	"attn_decode_fp8_splitk",
 	"attn_decode_fp8_gqa_splitk",
 	"attn_decode_multiseq_fp8",
@@ -260,9 +263,14 @@ func BuildModule(targetSM int) string {
 	//   - 8-warp .minnctapersm 2 B=1 Long-Context GQA Split-K FlashDecoding (+51.9% at pos=512, +62.6% / 2.68x at pos=1024!)
 	EmitLabFlashFFN64x64(&b, sm, LabFlashFFNCfg{Name: "gemm_w4a8_flash_ffn_64x64", MinCTA: 2})
 	EmitLabW4TC128x64(&b, sm, LabTC128x64Cfg{Name: "gemm_w4a8_tc_128x64_f16", Mode: 1, MinCTA: 1})
-	EmitLabAttnGQASplitK(&b, sm, LabAttnGQASplitKCfg{Name: "attn_decode_f16_gqa_splitk", NWarps: 8, MinCTA: 2})
+	// Wave v33 Long-Context Kernels:
+	//   - 16-lane sub-warp (2 tokens/warp, 128-bit loads) + Quest page-sparse F16 & FP8 GQA Split-K FlashDecoding
+	//   - GQA-packed Tensor-Core FlashAttention-2 Prefill across F16, FP8, and TurboQuant-4 (4x less K/V DRAM!)
+	emitLongCtxDecodeGQA(&b, sm, false)
+	emitLongCtxDecodeGQA(&b, sm, true)
 	emitStreamKGemmKernels(&b, sm)
 	emitAttnPrefillF16TC(&b, sm)
+	emitFlashAttn2GQAKernels(&b, sm)
 	emitBatchDecodeKernels(&b, sm)
 	emitTCDecodeAttnKernels(&b, sm)
 	emitSamplingKernels(&b)

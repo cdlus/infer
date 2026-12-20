@@ -879,15 +879,27 @@ func (e *Engine) resolveKernels() error {
 	}
 	// Request 64KB SMEM carveout so 26KB FlashAttention-2 TC fits 2 CTAs/SM on T4/L4/A100!
 	_ = driver.FuncSetAttribute(e.k.attnPrefillF16TC, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
+	if e.k.attnPrefillF16GQATC, err = get("attn_prefill_f16_gqa_tc"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnPrefillF16GQATC, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnPrefillQ8, err = get("attn_prefill_q8_0"); err != nil {
 		return err
 	}
 	if e.k.attnPrefillTurbo4, err = get("attn_prefill_turbo4"); err != nil {
 		return err
 	}
+	if e.k.attnPrefillTurbo4GQATC, err = get("attn_prefill_turbo4_gqa_tc"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnPrefillTurbo4GQATC, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	if e.k.attnPrefillFP8, err = get("attn_prefill_fp8"); err != nil {
 		return err
 	}
+	if e.k.attnPrefillFP8GQATC, err = get("attn_prefill_fp8_gqa_tc"); err != nil {
+		return err
+	}
+	_ = driver.FuncSetAttribute(e.k.attnPrefillFP8GQATC, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
 	return nil
 }
 
@@ -1818,7 +1830,50 @@ func (e *Engine) ensureKVCapacity(neededSlots int) error {
 			e.kvVMMCommitted[l] = needBytes
 			e.totalVRAM += 2 * delta
 		}
+		if l < len(e.kvScaleVMMReserved) && e.kvScaleVMMReserved[l] > 0 {
+			scRowB := uint64(e.Spec.NKVHeads) * 4
+			needSc := alignUpU64(uint64(neededSlots)*scRowB, e.kvVMMGran)
+			if needSc > e.kvScaleVMMReserved[l] {
+				needSc = e.kvScaleVMMReserved[l]
+			}
+			if needSc > e.kvScaleVMMCommitted[l] {
+				delta := needSc - e.kvScaleVMMCommitted[l]
+				off := e.kvScaleVMMCommitted[l]
+				hKS, err := driver.VMMCreatePhysical(e.Info.Handle, delta)
+				if err != nil {
+					return err
+				}
+				if err := driver.VMMMapAndAllow(e.Info.Handle, e.dKScale[l]+driver.DevicePtr(off), delta, hKS); err != nil {
+					driver.VMMReleasePhysical(hKS)
+					return err
+				}
+				hVS, err := driver.VMMCreatePhysical(e.Info.Handle, delta)
+				if err != nil {
+					driver.VMMUnmap(e.dKScale[l]+driver.DevicePtr(off), delta)
+					driver.VMMReleasePhysical(hKS)
+					return err
+				}
+				if err := driver.VMMMapAndAllow(e.Info.Handle, e.dVScale[l]+driver.DevicePtr(off), delta, hVS); err != nil {
+					driver.VMMReleasePhysical(hVS)
+					driver.VMMUnmap(e.dKScale[l]+driver.DevicePtr(off), delta)
+					driver.VMMReleasePhysical(hKS)
+					return err
+				}
+				e.kvVMMHandles = append(e.kvVMMHandles,
+					vmmKVMapping{ptr: e.dKScale[l] + driver.DevicePtr(off), size: delta, handle: hKS},
+					vmmKVMapping{ptr: e.dVScale[l] + driver.DevicePtr(off), size: delta, handle: hVS},
+				)
+				e.kvScaleVMMCommitted[l] = needSc
+				e.totalVRAM += 2 * delta
+			}
+		}
 		slotsL := int(e.kvVMMCommitted[l] / rowB)
+		if l < len(e.kvScaleVMMReserved) && e.kvScaleVMMReserved[l] > 0 {
+			scSlots := int(e.kvScaleVMMCommitted[l] / (uint64(e.Spec.NKVHeads) * 4))
+			if scSlots < slotsL {
+				slotsL = scSlots
+			}
+		}
 		if slotsL > e.maxSeqLen {
 			slotsL = e.maxSeqLen
 		}
@@ -2002,6 +2057,8 @@ func (e *Engine) allocRuntimeBuffers(needTEAL bool) error {
 		e.kvVMMGran = vmmGran
 		e.kvVMMReserved = make([]uint64, len(e.layers))
 		e.kvVMMCommitted = make([]uint64, len(e.layers))
+		e.kvScaleVMMReserved = make([]uint64, len(e.layers))
+		e.kvScaleVMMCommitted = make([]uint64, len(e.layers))
 		for l := range e.layers {
 			ldt := e.layerKVDType[l]
 			fullKV := uint64(e.maxSeqLen) * uint64(ldt.RowBytes(e.kvDim))
@@ -2020,11 +2077,27 @@ func (e *Engine) allocRuntimeBuffers(needTEAL bool) error {
 			e.kvVMMReserved[l] = vaSize
 			if ldt == kvcache.DTypeFP8 {
 				scBytes := uint64(e.maxSeqLen) * uint64(e.Spec.NKVHeads) * 4
-				if e.dKScale[l], err = e.allocVRAM(scBytes); err != nil {
-					return err
-				}
-				if e.dVScale[l], err = e.allocVRAM(scBytes); err != nil {
-					return err
+				if scBytes > vmmGran {
+					scVA := alignUpU64(scBytes, vmmGran)
+					pKS, rerr := driver.VMMAddressReserve(scVA, vmmGran)
+					if rerr != nil {
+						return rerr
+					}
+					pVS, rerr := driver.VMMAddressReserve(scVA, vmmGran)
+					if rerr != nil {
+						driver.VMMAddressFree(pKS, scVA)
+						return rerr
+					}
+					e.dKScale[l] = pKS
+					e.dVScale[l] = pVS
+					e.kvScaleVMMReserved[l] = scVA
+				} else {
+					if e.dKScale[l], err = e.allocVRAM(scBytes); err != nil {
+						return err
+					}
+					if e.dVScale[l], err = e.allocVRAM(scBytes); err != nil {
+						return err
+					}
 				}
 			}
 		}

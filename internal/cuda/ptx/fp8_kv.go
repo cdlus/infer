@@ -27,7 +27,7 @@ func emitFP8KVKernels(b *strings.Builder, targetSM int) {
 	emitFusedQKNormRoPEKVMultiSeqFP8(b, targetSM)
 	emitAttnPrefillFP8(b, targetSM)
 	emitAttnDecodeFP8SplitK(b, targetSM)
-	emitAttnDecodeFP8GQASplitK(b, targetSM)
+	// attn_decode_fp8_gqa_splitk is emitted via Wave v33 16-lane sub-warp emitLongCtxDecodeGQA in ptx.go
 	emitAttnDecodeMultiSeqFP8(b, targetSM)
 }
 
@@ -245,6 +245,7 @@ FP8QKR_MX:
     setp.ge.u32 %p0, %i, %hd; @%p0 bra FP8QKR_MXD;
     mul.wide.u32 %off, %i, 4;
     add.u64 %addr, %sBase, %off; ld.shared.f32 %v0, [%addr];
+    add.u64 %addr, %pVec, %off;  st.global.f32 [%addr], %v0;
     add.u64 %addr, %pVVec, %off; ld.global.f32 %v1, [%addr];
     add.u64 %addr, %svBase, %off; st.shared.f32 [%addr], %v1;
     abs.f32 %v0, %v0; max.f32 %mxK, %mxK, %v0;

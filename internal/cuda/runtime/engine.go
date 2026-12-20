@@ -297,9 +297,12 @@ type cudaKernels struct {
 	attnDecodeTurbo4Split driver.Function
 	attnPrefillF16        driver.Function
 	attnPrefillF16TC      driver.Function
+	attnPrefillF16GQATC   driver.Function
 	attnPrefillQ8         driver.Function
 	attnPrefillTurbo4     driver.Function
+	attnPrefillTurbo4GQATC driver.Function
 	attnPrefillFP8        driver.Function
+	attnPrefillFP8GQATC   driver.Function
 }
 
 // Engine is a zero-allocation NVIDIA CUDA Transformer inference runtime
@@ -418,6 +421,8 @@ type Engine struct {
 	kvVMMGran        uint64             // Physical VMM allocation granularity (typically 2 MiB)
 	kvVMMReserved    []uint64           // [nLayers] reserved VA size per K and V tensor
 	kvVMMCommitted   []uint64           // [nLayers] currently committed physical bytes per K and V tensor
+	kvScaleVMMReserved  []uint64        // [nLayers] reserved VA size for VMM-backed FP8 K/V scales (> gran only)
+	kvScaleVMMCommitted []uint64        // [nLayers] committed physical bytes for VMM-backed FP8 K/V scales
 	kvVMMHandles     []vmmKVMapping     // All mapped physical VMM chunks for clean Close()
 	kvCommittedSlots int                // Minimum committed token slots across all layers (O(1) hot-path check!)
 	dQuestMin        []driver.DevicePtr // [nLayers] Quest per-32-token page minK [maxPages, kvDim] f16
@@ -743,9 +748,19 @@ func (e *Engine) Close() {
 			if l < len(e.dVCache) && e.dVCache[l] != 0 {
 				driver.VMMAddressFree(e.dVCache[l], e.kvVMMReserved[l])
 			}
+			if l < len(e.kvScaleVMMReserved) && e.kvScaleVMMReserved[l] > 0 {
+				if l < len(e.dKScale) && e.dKScale[l] != 0 {
+					driver.VMMAddressFree(e.dKScale[l], e.kvScaleVMMReserved[l])
+				}
+				if l < len(e.dVScale) && e.dVScale[l] != 0 {
+					driver.VMMAddressFree(e.dVScale[l], e.kvScaleVMMReserved[l])
+				}
+			}
 		}
 		e.kvVMMReserved = nil
 		e.kvVMMCommitted = nil
+		e.kvScaleVMMReserved = nil
+		e.kvScaleVMMCommitted = nil
 		e.kvVMM = false
 	}
 	for _, p := range e.allocs {
