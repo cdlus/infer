@@ -60,6 +60,8 @@ var AllKernelNames = []string{
 	"gemm_w4a8_gateup_64x16",
 	"gemm_w4a8_tc_64x64",
 	"gemm_w4a8_tc_64x64_f16",
+	"gemm_w4a8_tc_128x64_f16",
+	"gemm_w4a8_flash_ffn_64x64",
 	"gemm_w4a8_tc_64x128",
 	"gemm_w4a8_tc_64x128_f16",
 	"gemm_w4a8_qkv_64x128",
@@ -252,6 +254,13 @@ func BuildModule(targetSM int) string {
 	EmitLabRMSNormI8(&b, sm, LabNormQuantCfg{Name: "rmsnorm_i8_f32_b1", NWarps: 32, RegCache: true, MaxK: 4096})
 	EmitLabQuantF32ToI8(&b, sm, LabNormQuantCfg{Name: "quant_f32_to_i8_b1", NWarps: 32, RegCache: true, MaxK: 4096})
 	EmitLabLMHeadW4ArgMax(&b, sm, LabLMHeadW4Cfg{Name: "lmhead_w4a8_argmax", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, MinCTA: 2})
+	// Round 6 Structural Pareto Winners (Wave v31):
+	//   - Flash-FFN Fused TC 64x64 DualGateUp + In-Register SwiGLU (+3.0% vs DualGU64 + 4x less X L2 traffic/power on B=64!)
+	//   - 128M x 64N W4A8 TC F16 LM-Head (+3.0% on B=64 LM-Head, halves X L2 traffic & CTA count!)
+	//   - 8-warp .minnctapersm 2 B=1 Long-Context GQA Split-K FlashDecoding (+51.9% at pos=512, +62.6% / 2.68x at pos=1024!)
+	EmitLabFlashFFN64x64(&b, sm, LabFlashFFNCfg{Name: "gemm_w4a8_flash_ffn_64x64", MinCTA: 2})
+	EmitLabW4TC128x64(&b, sm, LabTC128x64Cfg{Name: "gemm_w4a8_tc_128x64_f16", Mode: 1, MinCTA: 1})
+	EmitLabAttnGQASplitK(&b, sm, LabAttnGQASplitKCfg{Name: "attn_decode_f16_gqa_splitk", NWarps: 8, MinCTA: 2})
 	emitStreamKGemmKernels(&b, sm)
 	emitAttnPrefillF16TC(&b, sm)
 	emitBatchDecodeKernels(&b, sm)

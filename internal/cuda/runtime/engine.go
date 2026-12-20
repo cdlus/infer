@@ -172,6 +172,8 @@ type cudaKernels struct {
 	gemmW4A8GateUp16   driver.Function
 	gemmW4A8TC64        driver.Function
 	gemmW4A8TC64F16     driver.Function
+	gemmW4A8TC128x64F16 driver.Function
+	gemmW4A8FlashFFN64  driver.Function
 	gemmW4A8TC128       driver.Function
 	gemmW4A8TC128F16    driver.Function
 	gemmW4A8QKV128      driver.Function

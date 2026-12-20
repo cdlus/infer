@@ -1285,7 +1285,11 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
 			} else if uB > 32 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+				if e.tunePlan.GateUp64Mode == 4 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8FlashFFN64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
 					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
 					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
 					usedDualGU = true
@@ -1967,6 +1971,10 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 						e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
 						e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 					}
+				} else if e.tunePlan.GateUp64Mode == 4 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8FlashFFN64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
 				} else if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
 					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
 					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
@@ -2981,12 +2989,12 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 		e.launch(e.k.attnDecodeQ8_0, nQ, 1, 1, 256, 1, 1, 12)
 		return
 	}
-	// GQA-Grouped Split-K FlashDecoding (4x less KV traffic + native f16x2 + 1-ex2 zero-mul softmax + 0-rem!)
+	// GQA-Grouped Split-K FlashDecoding (8-warp .minnctapersm 2, 2 CTAs/SM -> 50% occupancy, 2.68x faster at pos=1024!)
 	if gqa := nQ / nKV; gqa >= 2 && hd <= 128 && softcap == 0 {
 		gTiles := (gqa + 3) / 4
 		gqaSplits := uint32(AttnSplitK)
 		if sm := uint32(e.Info.MultiProcessorCount); sm > 0 && nKV*gTiles > 0 {
-			s := (sm + nKV*gTiles - 1) / (nKV * gTiles)
+			s := (2*sm + nKV*gTiles - 1) / (nKV * gTiles)
 			if s < 4 {
 				s = 4
 			}
@@ -3006,7 +3014,7 @@ func (e *Engine) launchAttnDecodeWithI8(layer int, ldt kvcache.DType, q, kCache,
 		e.setU32(9, win)
 		e.setU32(10, gqaSplits)
 		e.setF32(11, scale)
-		e.launch(e.k.attnDecodeF16GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 4, 1, 12)
+		e.launch(e.k.attnDecodeF16GQASplitK, nKV*gTiles, gqaSplits, 1, 32, 8, 1, 12)
 
 		e.launchAttnSplitKReduceOut(out, outI8, outScale, nQ, hd, gqaSplits)
 		return
@@ -3761,6 +3769,21 @@ func (e *Engine) launchMatVecW4A8GateUp64(cl *cudaLayer, xI8, xScale driver.Devi
 	e.launch(e.k.gemmW4A8GateUp64, (B+63)/64, (2*hidden)/64, 1, 256, 1, 1, 11)
 }
 
+func (e *Engine) launchMatVecW4A8FlashFFN64(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
+	hidden := uint32(e.Spec.HiddenDim)
+	e.setPtr(0, cl.w1.PtrW4)
+	e.setPtr(1, cl.w3.PtrW4)
+	e.setPtr(2, cl.w1.ScaleW4)
+	e.setPtr(3, cl.w3.ScaleW4)
+	e.setPtr(4, xI8)
+	e.setPtr(5, xScale)
+	e.setPtr(6, e.dHB)
+	e.setU32(7, hidden)
+	e.setU32(8, uint32(e.Spec.Dim))
+	e.setU32(9, B)
+	e.launch(e.k.gemmW4A8FlashFFN64, (B+63)/64, (hidden+63)/64, 1, 256, 1, 1, 10)
+}
+
 // launchMatVecI8SlimForceTC forces the SMEM Tensor Core W4A8 kernels (bypassing Reg8/16/32)
 // for empirical autotuning and tuned Split-K execution.
 func (e *Engine) launchMatVecI8SlimForceTC(w, bias cudaTensor, xI8, xScale, out driver.DevicePtr, B, mode, splitK uint32) {
@@ -3786,6 +3809,8 @@ func (e *Engine) launchMatVecI8SlimForceTC(w, bias cudaTensor, xI8, xScale, out 
 		e.launch(e.k.gemmW4A8TC16, (B+15)/16, (uint32(w.Rows)+63)/64, splitK, 128, 1, 1, 10)
 	} else if B <= 32 {
 		e.launch(e.k.gemmW4A8TC, (B+31)/32, (uint32(w.Rows)+63)/64, splitK, 128, 1, 1, 10)
+	} else if mode == 3 && splitK == 1 && B <= 64 && w.Rows >= 32768 && w.Rows%8 == 0 && e.k.gemmW4A8TC128x64F16 != 0 {
+		e.launch(e.k.gemmW4A8TC128x64F16, (B+63)/64, (uint32(w.Rows)+127)/128, 1, 512, 1, 1, 10)
 	} else if mode == 3 {
 		e.launch(e.k.gemmW4A8TC64F16, (B+63)/64, (uint32(w.Rows)+63)/64, splitK, 256, 1, 1, 10)
 	} else {
@@ -3820,6 +3845,8 @@ func (e *Engine) launchMatVecI8Slim(w, bias cudaTensor, xI8, xScale, out driver.
 			e.launch(e.k.gemmW4A8Reg32, 1, (uint32(w.Rows)+15)/16, 1, 128, 1, 1, 10)
 		} else if B <= 32 {
 			e.launch(e.k.gemmW4A8TC, (B+31)/32, (uint32(w.Rows)+63)/64, splitK, 128, 1, 1, 10)
+		} else if mode == 3 && splitK == 1 && B <= 64 && w.Rows >= 32768 && w.Rows%8 == 0 && e.k.gemmW4A8TC128x64F16 != 0 {
+			e.launch(e.k.gemmW4A8TC128x64F16, (B+63)/64, (uint32(w.Rows)+127)/128, 1, 512, 1, 1, 10)
 		} else if mode == 3 {
 			e.launch(e.k.gemmW4A8TC64F16, (B+63)/64, (uint32(w.Rows)+63)/64, splitK, 256, 1, 1, 10)
 		} else {

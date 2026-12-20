@@ -9,7 +9,7 @@ func emitBatchDecodeKernels(b *strings.Builder, targetSM int) {
 	emitFusedQKNormRoPEKVMultiSeqF16(b)
 	emitAttnDecodeMultiSeqF16(b, targetSM)
 	emitAttnDecodeMultiSeqF16W4(b, targetSM)
-	emitAttnDecodeF16GQASplitK(b, targetSM)
+	// attn_decode_f16_gqa_splitk is emitted via EmitLabAttnGQASplitK (8-warp .minnctapersm 2, Wave v31) in ptx.go
 	emitFusedQKNormRoPEKVMultiSeqTurbo4(b)
 	emitAttnDecodeMultiSeqTurbo4(b, targetSM)
 }

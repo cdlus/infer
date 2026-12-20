@@ -244,7 +244,10 @@ func TestCUDAOperatorProfile(t *testing.T) {
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
 			} else {
-				if e.tunePlan.GateUp64Mode == 3 {
+				if e.tunePlan.GateUp64Mode == 4 {
+					e.launchMatVecW4A8FlashFFN64(cl, e.dXFP16, e.dXScale, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp64Mode == 3 {
 					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
 					usedDualGU = true
 				} else if e.tunePlan.GateUp64Mode == 1 {
