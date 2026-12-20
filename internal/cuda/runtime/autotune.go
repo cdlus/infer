@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 31
+const cudaTunePlanVersion = 32
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -57,7 +57,7 @@ type CUDATunePlan struct {
 
 	// B=33..64 empirical winners
 	QKV64Mode      int    `json:"qkv64_mode"`        // 0=QKV64 TC, 1=QKVReg64, 2=separate TC64
-	GateUp64Mode   int    `json:"gateup64_mode"`     // 0=separate TC64, 1=GateUp64 TC, 2=GateUpReg64
+	GateUp64Mode   int    `json:"gateup64_mode"`     // 0=separate TC64, 1=GateUp64 TC, 2=GateUpReg64, 3=DualGateUp+SwiGLU64
 	WoSplitK64     uint32 `json:"wo_splitk_64"`      // optimal Split-K for Wo
 	W2SplitK64     uint32 `json:"w2_splitk_64"`      // optimal Split-K for W2
 	UseWoStreamK64 bool   `json:"use_wo_streamk_64"` // Marlin Stream-K vs discrete Split-K for Wo
@@ -859,6 +859,14 @@ func (e *Engine) runCombinatorialAutoTune() {
 				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
 			})
 			modes = append(modes, 2)
+			if !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+				cands = append(cands, func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
+					e.launchMatVecW4A8DualGateUpSwiGLU64(l, e.dXFP16, e.dXScale, 64)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, 64)
+				})
+				modes = append(modes, 3)
+			}
 			e.tunePlan.GateUp64Mode = modes[competeGraphs(len(e.layers), 2, cands...)]
 		}
 		if !cl.bo.Present {

@@ -370,7 +370,13 @@ func (e *Engine) resolveKernels() error {
 	if e.k.quantF32ToI8, err = get("quant_f32_to_i8"); err != nil {
 		return err
 	}
+	if e.k.quantF32ToI8B1, err = get("quant_f32_to_i8_b1"); err != nil {
+		return err
+	}
 	if e.k.rmsNormI8, err = get("rmsnorm_i8_f32"); err != nil {
+		return err
+	}
+	if e.k.rmsNormI8B1, err = get("rmsnorm_i8_f32_b1"); err != nil {
 		return err
 	}
 	if e.k.splitKAddRMSNormI8, err = get("splitk_add_rmsnorm_i8"); err != nil {
@@ -477,6 +483,9 @@ func (e *Engine) resolveKernels() error {
 	if e.k.had32QuantF16ToI8, err = get("had32_quant_f16_to_i8"); err != nil {
 		return err
 	}
+	if e.k.had32QuantF16ToI8B1, err = get("had32_quant_f16_to_i8_b1"); err != nil {
+		return err
+	}
 	if e.k.gemmW4A8Reg32, err = get("gemm_w4a8_reg_16x32"); err != nil {
 		return err
 	}
@@ -487,6 +496,9 @@ func (e *Engine) resolveKernels() error {
 		return err
 	}
 	if e.k.gemmW4A8DualGU32, err = get("gemm_w4a8_dual_gu_swiglu_16x32"); err != nil {
+		return err
+	}
+	if e.k.gemmW4A8DualGU64, err = get("gemm_w4a8_dual_gu_swiglu_16x64"); err != nil {
 		return err
 	}
 	if e.k.matvecW4A8DualGU, err = get("matvec_w4a8_dual_gu_swiglu"); err != nil {

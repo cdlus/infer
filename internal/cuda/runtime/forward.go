@@ -1094,7 +1094,11 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 
 		if useI8Attn {
 			if !attnNormReady {
-				e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+				if uB == 1 && tokPtr == e.dCtrl {
+					e.launchRMSNormI8B1(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps)
+				} else {
+					e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+				}
 			}
 			attnNormReady = false
 			if uB == 1 && tokPtr == e.dCtrl && e.tunePlan.UseB1Dp4aQKV && cl.wq.PtrW4 != 0 && cl.wk.PtrW4 != 0 && cl.wv.PtrW4 != 0 && dim <= 4096 && dim%128 == 0 && qDim%16 == 0 && kvDim%16 == 0 {
@@ -1235,7 +1239,11 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 
 		if useI8FFN {
 			if !ffnNormReady {
-				e.launchRMSNormI8(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+				if uB == 1 && tokPtr == e.dCtrl {
+					e.launchRMSNormI8B1(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps)
+				} else {
+					e.launchRMSNormI8(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+				}
 			}
 			usedDualGU := false
 			if uB == 1 && tokPtr == e.dCtrl && e.tunePlan.UseB1Dp4aDualGU && !e.Spec.UseGeGLU && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && dim <= 4096 && dim%128 == 0 && hidden <= 16384 && hidden%256 == 0 {
@@ -1277,7 +1285,11 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
 			} else if uB > 32 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				if e.tunePlan.GateUp64Mode == 1 && hidden%64 == 0 {
+				if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp64Mode == 1 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp64Mode == 2 {
 					e.launchMatVecW4A8GateUpReg64(cl, e.dXFP16, e.dXScale, uB)
@@ -1920,10 +1932,21 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 				e.launchRMSNormI8(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
 			}
 			if uB <= 64 && w4FFN {
+				usedDualGU := false
 				if uB <= 8 && hidden%16 == 0 {
-					e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+					if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+						e.launchMatVecW4A8DualGateUpSwiGLU8(cl, e.dXFP16, e.dXScale, uB)
+						e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+						usedDualGU = true
+					} else {
+						e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+					}
 				} else if uB <= 16 && hidden%16 == 0 {
-					if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
+					if e.tunePlan.GateUp16Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+						e.launchMatVecW4A8DualGateUpSwiGLU16(cl, e.dXFP16, e.dXScale, uB)
+						e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+						usedDualGU = true
+					} else if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
 						e.launchMatVecW4A8GateUp16(cl, e.dXFP16, e.dXScale, uB)
 					} else if e.tunePlan.GateUp16Mode == 2 {
 						e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
@@ -1932,7 +1955,11 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 						e.launchMatVecW4A8GateUpReg16(cl, e.dXFP16, e.dXScale, uB)
 					}
 				} else if uB <= 32 && hidden%16 == 0 {
-					if e.tunePlan.GateUp32Mode == 1 {
+					if e.tunePlan.GateUp32Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+						e.launchMatVecW4A8DualGateUpSwiGLU32(cl, e.dXFP16, e.dXScale, uB)
+						e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+						usedDualGU = true
+					} else if e.tunePlan.GateUp32Mode == 1 {
 						e.launchMatVecW4A8GateUpReg32(cl, e.dXFP16, e.dXScale, uB)
 					} else if e.tunePlan.GateUp32Mode == 2 && hidden%64 == 0 {
 						e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
@@ -1940,6 +1967,10 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 						e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
 						e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 					}
+				} else if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
 				} else if e.tunePlan.GateUp64Mode == 1 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp64Mode == 2 && hidden%16 == 0 {
@@ -1948,7 +1979,9 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 					e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
-				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+				if !usedDualGU {
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+				}
 				if cl.postFFNNorm.Present {
 					e.launchMatVecI8Slim(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB2, uB, 0, 1)
 					e.launchRMSNorm(e.dXB2, cl.postFFNNorm.Ptr, e.dXB2, dim, eps, uB)
@@ -3095,6 +3128,21 @@ func (e *Engine) launchRMSNormI8(x, w, outI8, outScale driver.DevicePtr, K uint3
 	e.launch(e.k.rmsNormI8, B, 1, 1, 256, 1, 1, 7)
 }
 
+func (e *Engine) launchRMSNormI8B1(x, w, outI8, outScale driver.DevicePtr, K uint32, eps float32) {
+	e.setPtr(0, x)
+	e.setPtr(1, w)
+	e.setPtr(2, outI8)
+	e.setPtr(3, outScale)
+	e.setU32(4, K)
+	e.setF32(5, eps)
+	e.setU32(6, 0)
+	if K <= 4096 && e.k.rmsNormI8B1 != 0 {
+		e.launch(e.k.rmsNormI8B1, 1, 1, 1, 1024, 1, 1, 7)
+		return
+	}
+	e.launch(e.k.rmsNormI8, 1, 1, 1, 256, 1, 1, 7)
+}
+
 func (e *Engine) launchSplitKAddRMSNormI8(dX, dPart, normW, outI8, outScale driver.DevicePtr, B, K, splitK uint32, eps float32) {
 	e.setPtr(0, dX)
 	e.setPtr(1, dPart)
@@ -3144,6 +3192,10 @@ func (e *Engine) launchQuantF32ToI8(x, outI8, outScale driver.DevicePtr, K, B ui
 	e.setPtr(1, outI8)
 	e.setPtr(2, outScale)
 	e.setU32(3, K)
+	if B == 1 && K <= 4096 && e.k.quantF32ToI8B1 != 0 {
+		e.launch(e.k.quantF32ToI8B1, 1, 1, 1, 1024, 1, 1, 4)
+		return
+	}
 	e.launch(e.k.quantF32ToI8, B, 1, 1, 256, 1, 1, 4)
 }
 
@@ -3339,7 +3391,7 @@ func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU8(cl *cudaLayer, xI8, xScale dr
 	e.setU32(7, hidden)
 	e.setU32(8, uint32(e.Spec.Dim))
 	e.setU32(9, B)
-	e.launch(e.k.gemmW4A8DualGU8, 1, (hidden+15)/16, 1, 256, 1, 1, 10)
+	e.launch(e.k.gemmW4A8DualGU8, 1, (hidden+15)/16, 1, 128, 1, 1, 10)
 }
 
 func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU16(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
@@ -3354,7 +3406,7 @@ func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU16(cl *cudaLayer, xI8, xScale d
 	e.setU32(7, hidden)
 	e.setU32(8, uint32(e.Spec.Dim))
 	e.setU32(9, B)
-	e.launch(e.k.gemmW4A8DualGU16, 1, (hidden+15)/16, 1, 256, 1, 1, 10)
+	e.launch(e.k.gemmW4A8DualGU16, 1, (hidden+15)/16, 1, 128, 1, 1, 10)
 }
 
 func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU32(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
@@ -3370,6 +3422,21 @@ func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU32(cl *cudaLayer, xI8, xScale d
 	e.setU32(8, uint32(e.Spec.Dim))
 	e.setU32(9, B)
 	e.launch(e.k.gemmW4A8DualGU32, 1, (hidden+15)/16, 1, 128, 1, 1, 10)
+}
+
+func (e *Engine) launchMatVecW4A8DualGateUpSwiGLU64(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
+	hidden := uint32(e.Spec.HiddenDim)
+	e.setPtr(0, cl.w1.PtrW4)
+	e.setPtr(1, cl.w3.PtrW4)
+	e.setPtr(2, cl.w1.ScaleW4)
+	e.setPtr(3, cl.w3.ScaleW4)
+	e.setPtr(4, xI8)
+	e.setPtr(5, xScale)
+	e.setPtr(6, e.dHB)
+	e.setU32(7, hidden)
+	e.setU32(8, uint32(e.Spec.Dim))
+	e.setU32(9, B)
+	e.launch(e.k.gemmW4A8DualGU64, 1, (hidden+15)/16, 1, 128, 1, 1, 10)
 }
 
 func (e *Engine) launchMatVecW4A8B1DualGU(cl *cudaLayer, xI8, xScale driver.DevicePtr) {
@@ -3432,7 +3499,7 @@ func (e *Engine) launchMatVecW4A8B1QKV(cl *cudaLayer, xI8, xScale driver.DeviceP
 	e.setU32(14, uint32(e.qDim))
 	e.setU32(15, uint32(e.kvDim))
 	e.setU32(16, uint32(e.Spec.Dim))
-	e.launch(e.k.matvecW4A8QKV, (totDim+15)/16, 1, 1, 32, 8, 1, 17)
+	e.launch(e.k.matvecW4A8QKV, (totDim+7)/8, 1, 1, 32, 8, 1, 17)
 }
 
 func (e *Engine) launchHad32QuantF16ToI8(inF16, outI8, outScale driver.DevicePtr, K, B uint32) {
@@ -3440,6 +3507,10 @@ func (e *Engine) launchHad32QuantF16ToI8(inF16, outI8, outScale driver.DevicePtr
 	e.setPtr(1, outI8)
 	e.setPtr(2, outScale)
 	e.setU32(3, K)
+	if B == 1 && K <= 16384 && e.k.had32QuantF16ToI8B1 != 0 {
+		e.launch(e.k.had32QuantF16ToI8B1, 1, 1, 1, 1024, 1, 1, 4)
+		return
+	}
 	e.launch(e.k.had32QuantF16ToI8, B, 1, 1, 512, 1, 1, 4)
 }
 
@@ -3743,7 +3814,7 @@ func (e *Engine) launchMatVecI8Slim(w, bias cudaTensor, xI8, xScale, out driver.
 			e.launch(e.k.gemmW4A8Reg16, 1, (uint32(w.Rows)+15)/16, 1, 128, 1, 1, 10)
 		} else if B <= 16 {
 			e.launch(e.k.gemmW4A8TC16, (B+15)/16, (uint32(w.Rows)+63)/64, splitK, 128, 1, 1, 10)
-		} else if B <= 32 && splitK == 1 && mode != 3 && w.Rows <= 32768 {
+		} else if B <= 32 && splitK == 1 && w.Rows <= 1048560 {
 			e.launch(e.k.gemmW4A8Reg32, 1, (uint32(w.Rows)+15)/16, 1, 128, 1, 1, 10)
 		} else if B <= 32 {
 			e.launch(e.k.gemmW4A8TC, (B+31)/32, (uint32(w.Rows)+63)/64, splitK, 128, 1, 1, 10)
@@ -4304,7 +4375,7 @@ func (e *Engine) launchMegakernelTEAL(dim, qDim, kvDim, hidden, nHeads, nKV, hd,
 
 func (e *Engine) launchLMHeadW4ArgMax(lmT cudaTensor, dim uint32, eps float32, outNormReady bool) {
 	if !outNormReady {
-		e.launchRMSNormI8(e.dX, e.outputNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 1)
+		e.launchRMSNormI8B1(e.dX, e.outputNorm.Ptr, e.dXFP16, e.dXScale, dim, eps)
 	}
 	nCTAs := uint32(e.Info.MultiProcessorCount * 4)
 	if nCTAs < 32 {

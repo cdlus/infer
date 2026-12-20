@@ -413,10 +413,21 @@ func (e *Engine) ForwardBatchRagged(tokens, qIndptr, kvLens, seqSlots []int, seq
 		// FFN
 		if useI8FFN {
 			e.launchRMSNormI8(e.dX, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+			usedDualGU := false
 			if uB <= 8 && hidden%16 == 0 {
-				e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+				if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU8(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else {
+					e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+				}
 			} else if uB <= 16 && hidden%16 == 0 {
-				if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
+				if e.tunePlan.GateUp16Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU16(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp16Mode == 1 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp16(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp16Mode == 2 {
 					e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
@@ -425,7 +436,11 @@ func (e *Engine) ForwardBatchRagged(tokens, qIndptr, kvLens, seqSlots []int, seq
 					e.launchMatVecW4A8GateUpReg16(cl, e.dXFP16, e.dXScale, uB)
 				}
 			} else if uB <= 32 && hidden%16 == 0 {
-				if e.tunePlan.GateUp32Mode == 1 {
+				if e.tunePlan.GateUp32Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU32(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp32Mode == 1 {
 					e.launchMatVecW4A8GateUpReg32(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp32Mode == 2 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
@@ -434,7 +449,11 @@ func (e *Engine) ForwardBatchRagged(tokens, qIndptr, kvLens, seqSlots []int, seq
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
 			} else if uB <= 64 && hidden%16 == 0 {
-				if e.tunePlan.GateUp64Mode == 1 && hidden%64 == 0 {
+				if e.tunePlan.GateUp64Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp64Mode == 1 && hidden%64 == 0 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp64Mode == 2 {
 					e.launchMatVecW4A8GateUpReg64(cl, e.dXFP16, e.dXScale, uB)
@@ -446,7 +465,9 @@ func (e *Engine) ForwardBatchRagged(tokens, qIndptr, kvLens, seqSlots []int, seq
 				e.launchMatVecI8Cached(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
 				e.launchMatVecI8Cached(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 			}
-			e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			if !usedDualGU {
+				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			}
 			if cl.postFFNNorm.Present {
 				e.launchMatVecI8Slim(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB2, uB, 0, 1)
 				e.launchRMSNorm(e.dXB2, cl.postFFNNorm.Ptr, e.dXB2, dim, eps, uB)

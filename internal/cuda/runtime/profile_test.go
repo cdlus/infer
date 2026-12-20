@@ -133,9 +133,17 @@ func TestCUDAOperatorProfile(t *testing.T) {
 		e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
 		_ = driver.StreamSynchronize(e.stream)
 
-		normMs := timeOp(15, func() { e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB) })
+		normMs := timeOp(15, func() {
+			if uB == 1 && !isTree {
+				e.launchRMSNormI8B1(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps)
+			} else {
+				e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, uB)
+			}
+		})
 		qkvMs := timeOp(15, func() {
-			if uB <= 8 {
+			if uB == 1 && !isTree && e.tunePlan.UseB1Dp4aQKV {
+				e.launchMatVecW4A8B1QKV(cl, e.dXFP16, e.dXScale)
+			} else if uB <= 8 {
 				e.launchMatVecW4A8QKVReg8(cl, e.dXFP16, e.dXScale, uB)
 			} else if uB <= 16 {
 				if e.tunePlan.QKV16Mode == 1 {
@@ -175,7 +183,9 @@ func TestCUDAOperatorProfile(t *testing.T) {
 		})
 		qAttnMs := timeOp(15, func() { e.launchQuantF32ToI8(e.dAttnOut, e.dXFP16, e.dXScale, qDim, uB) })
 		woMs := timeOp(15, func() {
-			if uB <= 8 {
+			if uB == 1 && !isTree && e.tunePlan.UseB1Dp4aWo {
+				e.launchMatVecW4A8B1(cl.wo, cl.bo, e.dXFP16, e.dXScale, e.dX, 1)
+			} else if uB <= 8 {
 				e.launchMatVecI8Slim(cl.wo, cl.bo, e.dXFP16, e.dXScale, e.dX, uB, 1, 1)
 			} else if uB <= 16 {
 				if e.tunePlan.UseWoReg16 {
@@ -197,11 +207,23 @@ func TestCUDAOperatorProfile(t *testing.T) {
 				e.launchSplitKAddRMSNormI8(e.dX, e.dHB, cl.ffnNorm.Ptr, e.dXFP16, e.dXScale, uB, dim, e.tunePlan.WoSplitK64, eps)
 			}
 		})
+		usedDualGU := false
 		guMs := timeOp(15, func() {
-			if uB <= 8 {
-				e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+			if uB == 1 && !isTree && e.tunePlan.UseB1Dp4aDualGU {
+				e.launchMatVecW4A8B1DualGU(cl, e.dXFP16, e.dXScale)
+				usedDualGU = true
+			} else if uB <= 8 {
+				if e.tunePlan.UseDualGateUp8 {
+					e.launchMatVecW4A8DualGateUpSwiGLU8(cl, e.dXFP16, e.dXScale, uB)
+					usedDualGU = true
+				} else {
+					e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
+				}
 			} else if uB <= 16 {
-				if e.tunePlan.GateUp16Mode == 1 {
+				if e.tunePlan.GateUp16Mode == 3 {
+					e.launchMatVecW4A8DualGateUpSwiGLU16(cl, e.dXFP16, e.dXScale, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp16Mode == 1 {
 					e.launchMatVecW4A8GateUp16(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp16Mode == 2 {
 					e.launchMatVecI8SlimForceTC(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
@@ -210,7 +232,10 @@ func TestCUDAOperatorProfile(t *testing.T) {
 					e.launchMatVecW4A8GateUpReg16(cl, e.dXFP16, e.dXScale, uB)
 				}
 			} else if uB <= 32 {
-				if e.tunePlan.GateUp32Mode == 1 {
+				if e.tunePlan.GateUp32Mode == 3 {
+					e.launchMatVecW4A8DualGateUpSwiGLU32(cl, e.dXFP16, e.dXScale, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp32Mode == 1 {
 					e.launchMatVecW4A8GateUpReg32(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp32Mode == 2 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
@@ -219,7 +244,10 @@ func TestCUDAOperatorProfile(t *testing.T) {
 					e.launchMatVecI8SlimForceTC(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 				}
 			} else {
-				if e.tunePlan.GateUp64Mode == 1 {
+				if e.tunePlan.GateUp64Mode == 3 {
+					e.launchMatVecW4A8DualGateUpSwiGLU64(cl, e.dXFP16, e.dXScale, uB)
+					usedDualGU = true
+				} else if e.tunePlan.GateUp64Mode == 1 {
 					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
 				} else if e.tunePlan.GateUp64Mode == 2 {
 					e.launchMatVecW4A8GateUpReg64(cl, e.dXFP16, e.dXScale, uB)
@@ -229,9 +257,17 @@ func TestCUDAOperatorProfile(t *testing.T) {
 				}
 			}
 		})
-		swiMs := timeOp(15, func() { e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB) })
+		swiMs := timeOp(15, func() {
+			if usedDualGU {
+				e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+			} else {
+				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			}
+		})
 		w2Ms := timeOp(15, func() {
-			if uB <= 8 {
+			if uB == 1 && !isTree && e.tunePlan.UseB1Dp4aW2 {
+				e.launchMatVecW4A8B1(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 1)
+			} else if uB <= 8 {
 				e.launchMatVecI8Slim(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, uB, 1, 1)
 			} else if uB <= 16 {
 				if e.tunePlan.UseW2Reg16 {
@@ -254,7 +290,9 @@ func TestCUDAOperatorProfile(t *testing.T) {
 			}
 		})
 		lmMs := timeOp(15, func() {
-			if uB == 1 && !isTree && e.useMIPSLM {
+			if uB == 1 && !isTree && e.tunePlan.UseFusedW4LMHead {
+				e.launchLMHeadW4ArgMax(e.lmHead, dim, eps, false)
+			} else if uB == 1 && !isTree && e.useMIPSLM {
 				e.launchLMHeadMIPS(dim, eps)
 			} else if uB > 32 {
 				e.launchMatVecI8SlimForceTC(e.lmHead, cudaTensor{}, e.dXFP16, e.dXScale, e.dLogits, uB, 3, 1)

@@ -154,7 +154,9 @@ type cudaKernels struct {
 	gemmF16TC256   driver.Function
 
 	quantF32ToI8      driver.Function
+	quantF32ToI8B1    driver.Function
 	rmsNormI8         driver.Function
+	rmsNormI8B1       driver.Function
 	splitKAddRMSNormI8 driver.Function
 	swigluI8IO        driver.Function
 	had32F16ToI8    driver.Function
@@ -185,10 +187,12 @@ type cudaKernels struct {
 	gemmW4A8GateUpReg16 driver.Function
 	gemmW4A8DualGU16    driver.Function
 	had32QuantF16ToI8   driver.Function
+	had32QuantF16ToI8B1 driver.Function
 	gemmW4A8Reg32       driver.Function
 	gemmW4A8QKVReg32    driver.Function
 	gemmW4A8GateUpReg32 driver.Function
 	gemmW4A8DualGU32    driver.Function
+	gemmW4A8DualGU64    driver.Function
 	matvecW4A8DualGU    driver.Function
 	matvecW4A8          driver.Function
 	matvecW4A8QKV       driver.Function

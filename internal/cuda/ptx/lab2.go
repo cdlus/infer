@@ -336,7 +336,7 @@ func EmitLabRMSNormI8(b *strings.Builder, _ int, cfg LabNormQuantCfg) {
 )
 .maxntid %d, 1, 1
 %s{
-%s    .shared .align 16 .f32 smem[32];
+%s    .shared .align 16 .f32 smem[64];
     .reg .pred %%p<4>, %%pSmem, %%pGrp;
     .reg .b32 %%q<4>, %%pk, %%ones;
     .reg .s32 %%gsum, %%gtmp;
@@ -411,13 +411,13 @@ LRN_P1_END:
     setp.eq.u32 %%p0, %%lane, 0;
     @%%p0 mul.wide.u32 %%off, %%wid, 4; @%%p0 add.u64 %%saddr, %%sbase, %%off;
     @%%p0 st.shared.f32 [%%saddr], %%ss;
-    @%%p0 st.shared.f32 [%%saddr + 64], %%mx;
+    @%%p0 st.shared.f32 [%%saddr + 128], %%mx;
     bar.sync 0;
     setp.eq.u32 %%p0, %%wid, 0; @!%%p0 bra LRN_WAIT;
     setp.lt.u32 %%p1, %%lane, %d; mov.f32 %%ss, 0f00000000; mov.f32 %%mx, 0f00000000;
     @%%p1 mul.wide.u32 %%off, %%lane, 4; @%%p1 add.u64 %%saddr, %%sbase, %%off;
     @%%p1 ld.shared.f32 %%ss, [%%saddr];
-    @%%p1 ld.shared.f32 %%mx, [%%saddr + 64];
+    @%%p1 ld.shared.f32 %%mx, [%%saddr + 128];
 `, cfg.NWarps)
 	warpReduceSumF32(b, "%ss", "%tmp")
 	emitWarpMaxF32(b, "%mx", "%tmp")
@@ -487,7 +487,7 @@ func EmitLabQuantF32ToI8(b *strings.Builder, _ int, cfg LabNormQuantCfg) {
 )
 .maxntid %d, 1, 1
 %s{
-%s    .shared .align 16 .f32 smem[16];
+%s    .shared .align 16 .f32 smem[32];
     .reg .pred %%p<3>, %%pGrp;
     .reg .b32 %%q<4>, %%pk, %%ones;
     .reg .s32 %%gsum, %%gtmp;
@@ -611,7 +611,7 @@ func EmitLabHad32QuantSweep(b *strings.Builder, _ int, cfg LabNormQuantCfg) {
 )
 .maxntid %d, 1, 1
 %s{
-%s    .shared .align 16 .f32 smem[16];
+%s    .shared .align 16 .f32 smem[32];
     .reg .pred %%p<4>, %%pAct;
     .reg .b16 %%hr0, %%hr1;
     .reg .b32 %%q<4>, %%pk0, %%pk1, %%pk2, %%pk3, %%g01, %%g23, %%g45, %%g67, %%u01, %%u23, %%u45, %%u67, %%ones;

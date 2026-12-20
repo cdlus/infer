@@ -42,7 +42,9 @@ var AllKernelNames = []string{
 	"gemm_f16_fp16tc_256x128",
 	// Native 130-TOPS sm_75 INT8 Tensor Core Prefill GEMM & Quantizers
 	"quant_f32_to_i8",
+	"quant_f32_to_i8_b1",
 	"rmsnorm_i8_f32",
+	"rmsnorm_i8_f32_b1",
 	"splitk_add_rmsnorm_i8",
 	"swiglu_i8_io",
 	"had32_f16_to_i8",
@@ -74,10 +76,12 @@ var AllKernelNames = []string{
 	"gemm_w4a8_gateup_reg_16x16",
 	"gemm_w4a8_dual_gu_swiglu_16x16",
 	"had32_quant_f16_to_i8",
+	"had32_quant_f16_to_i8_b1",
 	"gemm_w4a8_reg_16x32",
 	"gemm_w4a8_qkv_reg_16x32",
 	"gemm_w4a8_gateup_reg_16x32",
 	"gemm_w4a8_dual_gu_swiglu_16x32",
+	"gemm_w4a8_dual_gu_swiglu_16x64",
 	"matvec_w4a8_dual_gu_swiglu",
 	"matvec_w4a8",
 	"matvec_w4a8_qkv",
@@ -228,18 +232,25 @@ func BuildModule(targetSM int) string {
 	emitGemmPrefillKernels(&b)
 	emitGemmI8PrefillKernels(&b, sm)
 	emitAdaGemmKernels(&b, sm)
-	// Kernel Lab Pareto Winners (Wave v26, v27, v28):
-	//   - Fused Dual-GEMM GateUp+In-Register SwiGLU (B=1..8, B=9..16, B=17..32 [+37.5% on B=32!])
-	//   - Dedicated B=1 dp4a W4A8 MatVecs: DualGateUp+SwiGLU (+9.6%), L2-Direct W2/Wo (+7.6%), Fused QKV (+9.2%)
-	//   - Zero-SMEM 16-Warp Register-Cached Had32+INT8 Quantizer (+7%..+16% vs SMEM!)
+	// Kernel Lab Pareto Winners (Wave v26, v27, v28, v29):
+	//   - Fused Dual-GEMM GateUp+In-Register SwiGLU:
+	//     * B=1..8 & B=9..16 (coupled KSlices=4 for 100% bit-exact parity; +14.3% on B=16!)
+	//     * B=17..32 (+37.5% on B=32!)
+	//     * B=33..64 Zero-SMEM KSlices=1 (+26.8% on B=64!)
+	//   - Dedicated B=1 Zero-SMEM L2-Direct dp4a W4A8 MatVecs: DualGateUp+SwiGLU, W2/Wo, Fused QKV (+3.7% vs SMEM!)
+	//   - Zero-SMEM Register-Cached Had32+INT8, RMSNormI8, QuantF32ToI8 (+5%..+15% on B=1 via 32-warp 1024-thread!)
 	//   - Persistent 2-Row/Warp dp4a W4A8 LM-Head + In-Register ArgMax (+43% vs MIPS-LM, +11% vs Dense W4A8!)
-	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x8", TileN: 8, KSlices: 8, UnsignedNibble: true})
-	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x16", TileN: 16, KSlices: 8, UnsignedNibble: true, MinCTA: 2})
+	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x8", TileN: 8, KSlices: 4, UnsignedNibble: false})
+	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x16", TileN: 16, KSlices: 4, UnsignedNibble: true, MinCTA: 2})
 	EmitLabDualGateUp32(&b, sm, LabDualGU32Cfg{Name: "gemm_w4a8_dual_gu_swiglu_16x32", KSlices: 2, UnsignedNibble: false, MinCTA: 2})
-	EmitLabMatVecW4DualGU(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 8, NRowsPerWarp: 1, Unsigned: true, SmemX: true})
+	EmitLabDualGateUpNS(&b, sm, LabDualGUNSCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x64", NSlices: 4, KSlices: 1, UnsignedNibble: false, MinCTA: 2})
+	EmitLabMatVecW4DualGU_L2(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 8, NRowsPerWarp: 1, Unsigned: false, MinCTA: 2})
 	EmitLabMatVecW4(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, SmemX: false})
-	EmitLabMatVecW4QKV(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_qkv", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, SmemX: true, MinCTA: 2})
+	EmitLabMatVecW4QKV_L2(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_qkv", NWarps: 8, NRowsPerWarp: 1, Unsigned: true, MinCTA: 0})
 	EmitLabHad32QuantSweep(&b, sm, LabNormQuantCfg{Name: "had32_quant_f16_to_i8", NWarps: 16, RegCache: true, MinCTA: 2, MaxK: 16384})
+	EmitLabHad32QuantSweep(&b, sm, LabNormQuantCfg{Name: "had32_quant_f16_to_i8_b1", NWarps: 32, RegCache: true, MaxK: 16384})
+	EmitLabRMSNormI8(&b, sm, LabNormQuantCfg{Name: "rmsnorm_i8_f32_b1", NWarps: 32, RegCache: true, MaxK: 4096})
+	EmitLabQuantF32ToI8(&b, sm, LabNormQuantCfg{Name: "quant_f32_to_i8_b1", NWarps: 32, RegCache: true, MaxK: 4096})
 	EmitLabLMHeadW4ArgMax(&b, sm, LabLMHeadW4Cfg{Name: "lmhead_w4a8_argmax", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, MinCTA: 2})
 	emitStreamKGemmKernels(&b, sm)
 	emitAttnPrefillF16TC(&b, sm)
