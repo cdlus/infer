@@ -188,6 +188,10 @@ type cudaKernels struct {
 	gemmW4A8Reg32       driver.Function
 	gemmW4A8QKVReg32    driver.Function
 	gemmW4A8GateUpReg32 driver.Function
+	gemmW4A8DualGU32    driver.Function
+	matvecW4A8DualGU    driver.Function
+	matvecW4A8          driver.Function
+	matvecW4A8QKV       driver.Function
 	gemmW4A8Reg64       driver.Function
 	gemmW4A8QKVReg64    driver.Function
 	gemmW4A8GateUpReg64 driver.Function

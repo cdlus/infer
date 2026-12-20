@@ -77,6 +77,10 @@ var AllKernelNames = []string{
 	"gemm_w4a8_reg_16x32",
 	"gemm_w4a8_qkv_reg_16x32",
 	"gemm_w4a8_gateup_reg_16x32",
+	"gemm_w4a8_dual_gu_swiglu_16x32",
+	"matvec_w4a8_dual_gu_swiglu",
+	"matvec_w4a8",
+	"matvec_w4a8_qkv",
 	"gemm_w4a8_reg_16x64",
 	"gemm_w4a8_qkv_reg_16x64",
 	"gemm_w4a8_gateup_reg_16x64",
@@ -224,12 +228,17 @@ func BuildModule(targetSM int) string {
 	emitGemmPrefillKernels(&b)
 	emitGemmI8PrefillKernels(&b, sm)
 	emitAdaGemmKernels(&b, sm)
-	// Kernel Lab Pareto Winners (Wave v26 & v27):
-	//   - Fused Dual-GEMM GateUp+In-Register SwiGLU (B=1..16, KSlices=8 bit-exact across 16x8 & 16x16)
+	// Kernel Lab Pareto Winners (Wave v26, v27, v28):
+	//   - Fused Dual-GEMM GateUp+In-Register SwiGLU (B=1..8, B=9..16, B=17..32 [+37.5% on B=32!])
+	//   - Dedicated B=1 dp4a W4A8 MatVecs: DualGateUp+SwiGLU (+9.6%), L2-Direct W2/Wo (+7.6%), Fused QKV (+9.2%)
 	//   - Zero-SMEM 16-Warp Register-Cached Had32+INT8 Quantizer (+7%..+16% vs SMEM!)
 	//   - Persistent 2-Row/Warp dp4a W4A8 LM-Head + In-Register ArgMax (+43% vs MIPS-LM, +11% vs Dense W4A8!)
 	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x8", TileN: 8, KSlices: 8, UnsignedNibble: true})
 	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x16", TileN: 16, KSlices: 8, UnsignedNibble: true, MinCTA: 2})
+	EmitLabDualGateUp32(&b, sm, LabDualGU32Cfg{Name: "gemm_w4a8_dual_gu_swiglu_16x32", KSlices: 2, UnsignedNibble: false, MinCTA: 2})
+	EmitLabMatVecW4DualGU(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 8, NRowsPerWarp: 1, Unsigned: true, SmemX: true})
+	EmitLabMatVecW4(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, SmemX: false})
+	EmitLabMatVecW4QKV(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_qkv", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, SmemX: true, MinCTA: 2})
 	EmitLabHad32QuantSweep(&b, sm, LabNormQuantCfg{Name: "had32_quant_f16_to_i8", NWarps: 16, RegCache: true, MinCTA: 2, MaxK: 16384})
 	EmitLabLMHeadW4ArgMax(&b, sm, LabLMHeadW4Cfg{Name: "lmhead_w4a8_argmax", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, MinCTA: 2})
 	emitStreamKGemmKernels(&b, sm)

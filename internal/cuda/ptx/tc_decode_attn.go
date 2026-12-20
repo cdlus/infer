@@ -50,7 +50,9 @@ func emitTCDecodeAttnBody(b *strings.Builder, targetSM int, ragged bool) {
     .param .u32 p_groupK,
     .param .u32 p_sharedPrefix,
     .param .f32 p_attnScale
-) {
+)
+.maxntid 128, 1, 1
+{
 `)
 	} else {
 		b.WriteString(`
@@ -74,7 +76,9 @@ func emitTCDecodeAttnBody(b *strings.Builder, targetSM int, ragged bool) {
     .param .u32 p_maxBlks,
     .param .u32 p_sharedPrefix,
     .param .f32 p_attnScale
-) {
+)
+.maxntid 128, 1, 1
+{
 `)
 	}
 

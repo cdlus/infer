@@ -90,8 +90,9 @@ func TestCUDAOperatorProfile(t *testing.T) {
 
 	fmt.Printf("\n=== CUDA Per-Operator Profile [%s sm_%d | %d SMs | L=%d D=%d H=%d Q=%d KV=%d V=%d] ===\n",
 		e.Info.Name, e.Info.SMVersion(), e.Info.MultiProcessorCount, nLayers, dim, hidden, qDim, kvDim, vocab)
-	fmt.Printf("TunePlan: B1Graph=%v DecoupledMIPS=%v DualGU8=%v QKV16=%d GU16=%d WoR16=%v W2R16=%v | QKVR32=%v GU32=%d WoR32=%v(%d) W2R32=%v(%d) | QKV64=%d GU64=%d WoSK64=%d(stm=%v) W2SK64=%d(stm=%v) | TCAttnS=%v W4AttnS=%v TCAttn=%v W4Attn=%v | Prefill128=%v PQKV=%v PGU128=%v PFusedEpi=%v(%d/%d)\n",
-		e.tunePlan.UseB1W4A8Graph, e.tunePlan.UseDecoupledMIPS, e.tunePlan.UseDualGateUp8,
+	fmt.Printf("TunePlan: B1Graph=%v B1Dp4a=(qkv=%v wo=%v gu=%v w2=%v) W4LM=%v DecoupledMIPS=%v DualGU8=%v QKV16=%d GU16=%d WoR16=%v W2R16=%v | QKVR32=%v GU32=%d WoR32=%v(%d) W2R32=%v(%d) | QKV64=%d GU64=%d WoSK64=%d(stm=%v) W2SK64=%d(stm=%v) | TCAttnS=%v W4AttnS=%v TCAttn=%v W4Attn=%v | Prefill128=%v PQKV=%v PGU128=%v PFusedEpi=%v(%d/%d)\n",
+		e.tunePlan.UseB1W4A8Graph, e.tunePlan.UseB1Dp4aQKV, e.tunePlan.UseB1Dp4aWo, e.tunePlan.UseB1Dp4aDualGU, e.tunePlan.UseB1Dp4aW2,
+		e.tunePlan.UseFusedW4LMHead, e.tunePlan.UseDecoupledMIPS, e.tunePlan.UseDualGateUp8,
 		e.tunePlan.QKV16Mode, e.tunePlan.GateUp16Mode, e.tunePlan.UseWoReg16, e.tunePlan.UseW2Reg16,
 		e.tunePlan.UseQKVReg32, e.tunePlan.GateUp32Mode, e.tunePlan.UseWoReg32, e.tunePlan.WoSplitK32, e.tunePlan.UseW2Reg32, e.tunePlan.W2SplitK32,
 		e.tunePlan.QKV64Mode, e.tunePlan.GateUp64Mode, e.tunePlan.WoSplitK64, e.tunePlan.UseWoStreamK64, e.tunePlan.W2SplitK64, e.tunePlan.UseW2StreamK64,

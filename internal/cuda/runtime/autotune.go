@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 30
+const cudaTunePlanVersion = 31
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -29,9 +29,13 @@ type CUDATunePlan struct {
 	TuneTimeMs float64 `json:"tune_time_ms"`
 	FromCache  bool    `json:"-"`
 
-	// B=1 W4G128 Persistent Megakernel occupancy, B=1 W4A8 Graph toggle, Fused W4 LM-Head / Decoupled MIPS-LM, & Split-K attention crossover
+	// B=1 W4G128 Persistent Megakernel occupancy, B=1 W4A8 Graph + dp4a MatVecs, Fused W4 LM-Head / Decoupled MIPS-LM, & Split-K attention crossover
 	W4CTAsPerSM      int    `json:"w4_ctas_per_sm"`
 	UseB1W4A8Graph   bool   `json:"use_b1_w4a8_graph"`
+	UseB1Dp4aQKV     bool   `json:"use_b1_dp4a_qkv"`
+	UseB1Dp4aWo      bool   `json:"use_b1_dp4a_wo"`
+	UseB1Dp4aDualGU  bool   `json:"use_b1_dp4a_dual_gu"`
+	UseB1Dp4aW2      bool   `json:"use_b1_dp4a_w2"`
 	UseFusedW4LMHead bool   `json:"use_fused_w4_lmhead"`
 	UseDecoupledMIPS bool   `json:"use_decoupled_mips"`
 	SplitKAttnSeq    uint32 `json:"splitk_attn_seq"`
@@ -372,52 +376,6 @@ func (e *Engine) runCombinatorialAutoTune() {
 		return bestIdx
 	}
 
-	// Closed-Loop End-to-End Multi-Seq Step Timer: runs the ACTUAL full-model CUDA Graph decode loop
-	// (warmupSteps to engage real GPU TDP power/clock steady state, then measures timedSteps ms/step).
-	// Eliminates surrogate micro-benchmark mismatch (e.g. high-Watt dp4a looking faster in 10ms bursts
-	// while throttling 70W TDP clocks over sustained decode) with ZERO hardcoded model/GPU cutoffs!
-	timeFullMultiSeqStep := func(B, warmupSteps, timedSteps int) float32 {
-		seqCap := 16
-		if e.maxSeqLen < B*seqCap {
-			seqCap = 4
-		}
-		if e.maxSeqLen < B*seqCap {
-			return 1e30
-		}
-		if e.batchGraphExec != 0 {
-			driver.GraphExecDestroy(e.batchGraphExec)
-			e.batchGraphExec = 0
-			e.batchGraphB = 0
-			e.batchGraphSeqCap = 0
-		}
-		e.ResetKV()
-		toks := make([]int, B)
-		out := make([]int, B)
-		for i := range toks {
-			toks[i] = (100 + i*17) % e.Spec.VocabSize
-		}
-		for s := 0; s < warmupSteps; s++ {
-			e.ForwardBatchMultiSeqGreedy(toks, s%seqCap, seqCap, out)
-			copy(toks, out)
-		}
-		_ = driver.StreamSynchronize(e.stream)
-		tStart := time.Now()
-		for s := 0; s < timedSteps; s++ {
-			e.ForwardBatchMultiSeqGreedy(toks, (warmupSteps+s)%seqCap, seqCap, out)
-			copy(toks, out)
-		}
-		_ = driver.StreamSynchronize(e.stream)
-		ms := float32(time.Since(tStart).Microseconds()) / 1000.0 / float32(timedSteps)
-		if e.batchGraphExec != 0 {
-			driver.GraphExecDestroy(e.batchGraphExec)
-			e.batchGraphExec = 0
-			e.batchGraphB = 0
-			e.batchGraphSeqCap = 0
-		}
-		e.ResetKV()
-		return ms
-	}
-
 	cl := &e.layers[0]
 	dim := uint32(e.Spec.Dim)
 	qDim := uint32(e.qDim)
@@ -464,6 +422,48 @@ func (e *Engine) runCombinatorialAutoTune() {
 			e.tunePlan.UseFusedW4LMHead = competeGraphs(1, 5,
 				baselineLM,
 				func(_ *cudaLayer) { e.launchLMHeadW4ArgMax(e.lmHead, dim, eps, false) },
+			) == 1
+		}
+	}
+
+	// --- 0b. Empirically compete B=1 dp4a W4A8 MatVecs vs Reg16x8 MMA BEFORE Megakernel vs B1-W4A8Graph ---
+	if e.useI8Prefill && cl.wq.PtrW4 != 0 && cl.wk.PtrW4 != 0 && cl.wv.PtrW4 != 0 &&
+		cl.wo.PtrW4 != 0 && cl.w1.PtrW4 != 0 && cl.w2.PtrW4 != 0 && cl.w3.PtrW4 != 0 {
+		ctrl := e.hCtrl.Int32s()
+		ctrl[0] = 100
+		ctrl[1] = 0
+		ctrl[2] = 1
+		_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)
+		e.launchEmbed(e.tokEmb, e.dCtrl, e.dX, dim, e.Spec.EmbedScale, 1)
+		e.launchRMSNormI8(e.dX, cl.attnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 1)
+		_ = driver.StreamSynchronize(e.stream)
+
+		if dim <= 4096 && dim%128 == 0 && qDim%16 == 0 && kvDim%16 == 0 {
+			e.tunePlan.UseB1Dp4aQKV = competeGraphs(burstLayers, 2,
+				func(l *cudaLayer) { e.launchMatVecW4A8QKVReg8(l, e.dXFP16, e.dXScale, 1) },
+				func(l *cudaLayer) { e.launchMatVecW4A8B1QKV(l, e.dXFP16, e.dXScale) },
+			) == 1
+		}
+		if !e.Spec.UseGeGLU && dim <= 4096 && dim%128 == 0 && hidden <= 16384 && hidden%256 == 0 {
+			e.tunePlan.UseB1Dp4aDualGU = competeGraphs(burstLayers, 2,
+				func(l *cudaLayer) { e.launchMatVecW4A8DualGateUpSwiGLU8(l, e.dXFP16, e.dXScale, 1) },
+				func(l *cudaLayer) { e.launchMatVecW4A8B1DualGU(l, e.dXFP16, e.dXScale) },
+			) == 1
+		}
+		if qDim%128 == 0 && !cl.postAttnNorm.Present {
+			e.launchQuantF32ToI8(e.dQ, e.dXFP16, e.dXScale, qDim, 1)
+			_ = driver.StreamSynchronize(e.stream)
+			e.tunePlan.UseB1Dp4aWo = competeGraphs(burstLayers, 2,
+				func(l *cudaLayer) { e.launchMatVecI8Slim(l.wo, l.bo, e.dXFP16, e.dXScale, e.dXB, 1, 0, 1) },
+				func(l *cudaLayer) { e.launchMatVecW4A8B1(l.wo, l.bo, e.dXFP16, e.dXScale, e.dXB, 0) },
+			) == 1
+		}
+		if hidden%128 == 0 && !cl.postFFNNorm.Present {
+			e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, 1)
+			_ = driver.StreamSynchronize(e.stream)
+			e.tunePlan.UseB1Dp4aW2 = competeGraphs(burstLayers, 2,
+				func(l *cudaLayer) { e.launchMatVecI8Slim(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB, 1, 0, 1) },
+				func(l *cudaLayer) { e.launchMatVecW4A8B1(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB, 0) },
 			) == 1
 		}
 	}
@@ -737,50 +737,38 @@ func (e *Engine) runCombinatorialAutoTune() {
 			) == 0
 		}
 		if hidden%16 == 0 {
-			// Compete GateUp32 end-to-end under sustained TDP (seqCap=4 works even at maxSeq=512!)
-			if e.maxSeqLen >= 32*4 {
-				modes := []int{0, 1}
-				if hidden%64 == 0 {
-					modes = append(modes, 2)
-				}
-				bestMode := 0
-				bestMs := float32(1e30)
-				for _, m := range modes {
-					e.tunePlan.GateUp32Mode = m
-					if ms := timeFullMultiSeqStep(32, 24, 10); ms < bestMs {
-						bestMs = ms
-						bestMode = m
-					}
-				}
-				e.tunePlan.GateUp32Mode = bestMode
-			} else {
-				cands := []func(*cudaLayer){
-					func(l *cudaLayer) {
-						e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
-						e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 32, 3, 1)
-						e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 32, 3, 1)
-						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
-						e.launchMatVecI8Slim(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 32, 1, 1)
-					},
-					func(l *cudaLayer) {
-						e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
-						e.launchMatVecW4A8GateUpReg32(l, e.dXFP16, e.dXScale, 32)
-						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
-						e.launchMatVecI8Slim(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 32, 1, 1)
-					},
-				}
-				modes := []int{0, 1}
-				if hidden%64 == 0 {
-					cands = append(cands, func(l *cudaLayer) {
-						e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
-						e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, 32)
-						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
-						e.launchMatVecI8Slim(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 32, 1, 1)
-					})
-					modes = append(modes, 2)
-				}
-				e.tunePlan.GateUp32Mode = modes[competeGraphs(burstLayers, 2, cands...)]
+			// Interleaved forward+reverse full-model CUDA Graph tournament (cancels boost/thermal drift!)
+			cands := []func(*cudaLayer){
+				func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
+					e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 32, 3, 1)
+					e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 32, 3, 1)
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
+				},
+				func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
+					e.launchMatVecW4A8GateUpReg32(l, e.dXFP16, e.dXScale, 32)
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
+				},
 			}
+			modes := []int{0, 1}
+			if hidden%64 == 0 {
+				cands = append(cands, func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
+					e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, 32)
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 32)
+				})
+				modes = append(modes, 2)
+			}
+			if !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+				cands = append(cands, func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 32)
+					e.launchMatVecW4A8DualGateUpSwiGLU32(l, e.dXFP16, e.dXScale, 32)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, 32)
+				})
+				modes = append(modes, 3)
+			}
+			e.tunePlan.GateUp32Mode = modes[competeGraphs(len(e.layers), 2, cands...)]
 		}
 		{
 			cands := []func(*cudaLayer){
@@ -835,78 +823,43 @@ func (e *Engine) runCombinatorialAutoTune() {
 			}
 		}
 
-		// 2c. B=64 Closed-Loop TDP + Interleaved Tournament
+		// 2c. B=64 Interleaved Forward+Reverse Full-Model Tournament (cancels boost/thermal drift!)
 		if qDim%64 == 0 && kvDim%64 == 0 {
-			if e.maxSeqLen >= 64*4 {
-				bestMode := 0
-				bestMs := float32(1e30)
-				for _, m := range []int{0, 1, 2} {
-					e.tunePlan.QKV64Mode = m
-					if ms := timeFullMultiSeqStep(64, 36, 16); ms < bestMs {
-						bestMs = ms
-						bestMode = m
-					}
-				}
-				e.tunePlan.QKV64Mode = bestMode
-			} else {
-				e.tunePlan.QKV64Mode = competeGraphs(burstLayers, 2,
-					func(l *cudaLayer) { e.launchMatVecW4A8QKV64(l, e.dXFP16, e.dXScale, 64) },
-					func(l *cudaLayer) { e.launchMatVecW4A8QKVReg64(l, e.dXFP16, e.dXScale, 64) },
-					func(l *cudaLayer) {
-						e.launchMatVecI8SlimForceTC(l.wq, l.bq, e.dXFP16, e.dXScale, e.dQ, 64, 0, 1)
-						e.launchMatVecI8SlimForceTC(l.wk, l.bk, e.dXFP16, e.dXScale, e.dK, 64, 0, 1)
-						e.launchMatVecI8SlimForceTC(l.wv, l.bv, e.dXFP16, e.dXScale, e.dV, 64, 0, 1)
-					},
-				)
-			}
+			e.tunePlan.QKV64Mode = competeGraphs(len(e.layers), 2,
+				func(l *cudaLayer) { e.launchMatVecW4A8QKV64(l, e.dXFP16, e.dXScale, 64) },
+				func(l *cudaLayer) { e.launchMatVecW4A8QKVReg64(l, e.dXFP16, e.dXScale, 64) },
+				func(l *cudaLayer) {
+					e.launchMatVecI8SlimForceTC(l.wq, l.bq, e.dXFP16, e.dXScale, e.dQ, 64, 0, 1)
+					e.launchMatVecI8SlimForceTC(l.wk, l.bk, e.dXFP16, e.dXScale, e.dK, 64, 0, 1)
+					e.launchMatVecI8SlimForceTC(l.wv, l.bv, e.dXFP16, e.dXScale, e.dV, 64, 0, 1)
+				},
+			)
 		}
 		if hidden%16 == 0 {
-			// Compete GateUp64 end-to-end under sustained TDP (seqCap=4 works even at maxSeq=512!)
-			if e.maxSeqLen >= 64*4 {
-				modes := []int{0}
-				if hidden%64 == 0 {
-					modes = append(modes, 1)
-				}
-				modes = append(modes, 2)
-				bestMode := 0
-				bestMs := float32(1e30)
-				for _, m := range modes {
-					e.tunePlan.GateUp64Mode = m
-					if ms := timeFullMultiSeqStep(64, 36, 16); ms < bestMs {
-						bestMs = ms
-						bestMode = m
-					}
-				}
-				e.tunePlan.GateUp64Mode = bestMode
-			} else {
-				cands := []func(*cudaLayer){
-					func(l *cudaLayer) {
-						e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
-						e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 64, 3, 1)
-						e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 64, 3, 1)
-						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
-						e.launchMatVecW4A8StreamK(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 64, 1)
-					},
-				}
-				modes := []int{0}
-				if hidden%64 == 0 {
-					cands = append(cands, func(l *cudaLayer) {
-						e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
-						e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, 64)
-						e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
-						e.launchMatVecW4A8StreamK(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 64, 1)
-					})
-					modes = append(modes, 1)
-				}
+			cands := []func(*cudaLayer){
+				func(l *cudaLayer) {
+					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
+					e.launchMatVecI8SlimForceTC(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, 64, 3, 1)
+					e.launchMatVecI8SlimForceTC(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, 64, 3, 1)
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
+				},
+			}
+			modes := []int{0}
+			if hidden%64 == 0 {
 				cands = append(cands, func(l *cudaLayer) {
 					e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
-					e.launchMatVecW4A8GateUpReg64(l, e.dXFP16, e.dXScale, 64)
+					e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, 64)
 					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
-					e.launchMatVecW4A8StreamK(l.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, 64, 1)
 				})
-				modes = append(modes, 2)
-				e.tunePlan.GateUp64Mode = modes[competeGraphs(burstLayers, 2, cands...)]
+				modes = append(modes, 1)
 			}
+			cands = append(cands, func(l *cudaLayer) {
+				e.launchRMSNormI8(e.dX, l.ffnNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 64)
+				e.launchMatVecW4A8GateUpReg64(l, e.dXFP16, e.dXScale, 64)
+				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, 64)
+			})
+			modes = append(modes, 2)
+			e.tunePlan.GateUp64Mode = modes[competeGraphs(len(e.layers), 2, cands...)]
 		}
 		if !cl.bo.Present {
 			cands := []func(*cudaLayer){

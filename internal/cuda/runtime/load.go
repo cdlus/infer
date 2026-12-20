@@ -486,6 +486,18 @@ func (e *Engine) resolveKernels() error {
 	if e.k.gemmW4A8GateUpReg32, err = get("gemm_w4a8_gateup_reg_16x32"); err != nil {
 		return err
 	}
+	if e.k.gemmW4A8DualGU32, err = get("gemm_w4a8_dual_gu_swiglu_16x32"); err != nil {
+		return err
+	}
+	if e.k.matvecW4A8DualGU, err = get("matvec_w4a8_dual_gu_swiglu"); err != nil {
+		return err
+	}
+	if e.k.matvecW4A8, err = get("matvec_w4a8"); err != nil {
+		return err
+	}
+	if e.k.matvecW4A8QKV, err = get("matvec_w4a8_qkv"); err != nil {
+		return err
+	}
 	if e.k.gemmW4A8Reg64, err = get("gemm_w4a8_reg_16x64"); err != nil {
 		return err
 	}
