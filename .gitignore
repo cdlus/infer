@@ -1,0 +1,20 @@
+# Binaries & test executables
+*.exe
+*.test
+/infer
+/go-infer
+$mem
+
+# Profiles, PTX/CUBIN dumps & build artifacts
+*.prof
+*.out
+*.ptx
+*.cubin
+
+# Models & local caches
+models/
+*.gguf
+*.bin
+*.patch.json
+*.tune.json
+.DS_Store
