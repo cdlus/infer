@@ -1255,6 +1255,8 @@ MF_RED:
 	b.WriteString(`
     setp.eq.u32 %p0, %lane, 0; @!%p0 bra MF_EXIT;
     st.global.u32 [%pdArgMax], %bestI;
+    setp.eq.u64 %p0, %pState, 0; @%p0 bra MF_EXIT;
+    setp.eq.u64 %p0, %pHot, 0;   @%p0 bra MF_EXIT;
     // Record winning token into 64-entry GPU hot ring (slots 32..63 dynamic, 0..31 fixed common tokens!)
     ld.global.u32 %rPtr, [%pState + 8];
     and.b32 %rSlot, %rPtr, 31;

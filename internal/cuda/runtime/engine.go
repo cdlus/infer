@@ -220,6 +220,7 @@ type cudaKernels struct {
 	lmHeadMIPSScanCoarse driver.Function
 	lmHeadMIPSVerify     driver.Function
 	lmHeadMIPSFinish     driver.Function
+	lmHeadW4ArgMax       driver.Function
 
 	embedF32     driver.Function
 	embedF16     driver.Function
@@ -368,6 +369,7 @@ type Engine struct {
 	dMipsState     driver.DevicePtr // [4] u32: [f32 xNorm, s32 bestOrdered, u32 ringPtr, pad]
 	dMipsHot       driver.DevicePtr // [128] u32 GPU hot-token ring for instant lower-bound seeding
 	useMIPSLM       bool
+	disableMIPS     bool
 	mipsExactMode   uint32 // 0 = Q8_0_SOA, 1 = Q6_KA
 	draftVocabLimit int    // VocabTrim (arXiv 2025): optional draft-only LM-head vocab cap (0 = full vocab)
 	dLogits       driver.DevicePtr // [MaxBatchDecode * vocabSize] f32
@@ -480,7 +482,9 @@ func (e *Engine) Summary() string {
 			tealTag = " | Megakernel-MPK"
 		}
 	}
-	if e.useMIPSLM {
+	if !e.disableMIPS && e.tunePlan.UseFusedW4LMHead && e.lmHead.PtrW4 != 0 && e.Spec.Dim <= 4096 && e.Spec.Dim%128 == 0 && e.Spec.FinalSoftCap == 0 {
+		tealTag += " | W4LM-ArgMax"
+	} else if e.useMIPSLM {
 		tealTag += " | MIPS-LM"
 	}
 	if e.draftVocabLimit > 0 && e.draftVocabLimit < e.Spec.VocabSize {

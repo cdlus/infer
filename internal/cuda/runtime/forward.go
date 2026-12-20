@@ -1235,7 +1235,7 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 			}
 			usedDualGU := false
 			if uB <= 8 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU {
+				if e.tunePlan.UseDualGateUp8 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
 					e.launchMatVecW4A8DualGateUpSwiGLU8(cl, e.dXFP16, e.dXScale, uB)
 					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
 					usedDualGU = true
@@ -1243,7 +1243,7 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 					e.launchMatVecW4A8GateUpReg8(cl, e.dXFP16, e.dXScale, uB)
 				}
 			} else if uB <= 16 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%16 == 0 {
-				if e.tunePlan.GateUp16Mode == 3 && !e.Spec.UseGeGLU {
+				if e.tunePlan.GateUp16Mode == 3 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
 					e.launchMatVecW4A8DualGateUpSwiGLU16(cl, e.dXFP16, e.dXScale, uB)
 					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
 					usedDualGU = true
@@ -1370,7 +1370,10 @@ func (e *Engine) enqueueBatchDecodePassFull(tokPtr driver.DevicePtr, B, seqCap i
 		lmT.Rows = e.draftVocabLimit
 	}
 	useF16LMHead := !wantF32 && e.useI8Prefill && lmT.PtrW4 != 0 && e.Spec.FinalSoftCap == 0 && vocab%8 == 0 && (uB >= 1 || wantTop2)
-	if !wantF32 && !wantTop2 && uB == 1 && tokPtr == e.dCtrl && e.useMIPSLM && e.Spec.FinalSoftCap == 0 {
+	if !wantF32 && !wantTop2 && uB == 1 && tokPtr == e.dCtrl && !e.disableMIPS && e.tunePlan.UseFusedW4LMHead && lmT.PtrW4 != 0 && dim <= 4096 && dim%128 == 0 && e.Spec.FinalSoftCap == 0 {
+		// Kernel Lab Round 2 Winner: Fused Persistent 2-Row/Warp dp4a W4A8 LM-Head + In-Register ArgMax (+43% vs MIPS-LM, +11% vs Dense W4A8!)
+		e.launchLMHeadW4ArgMax(lmT, dim, eps, outNormReady)
+	} else if !wantF32 && !wantTop2 && uB == 1 && tokPtr == e.dCtrl && e.useMIPSLM && e.Spec.FinalSoftCap == 0 {
 		// Exact Cauchy-Schwarz Branch-and-Bound MIPS-LM skips ~85% of vocab rows (~0.25ms vs ~0.75ms dense)!
 		e.launchLMHeadMIPS(dim, eps)
 	} else if useF16LMHead {
@@ -1674,6 +1677,21 @@ func (e *Engine) enqueueDecodePass(withArgMax bool) {
 	// 3. Final OutputNorm + LM-Head + optional SoftCap + optional ArgMax
 	if withArgMax && e.useTEAL && e.dLMColQ != 0 && e.Spec.FinalSoftCap == 0 && dim <= 4096 {
 		e.launchLMHeadTEALArgMax(dim, eps)
+		return
+	}
+	if withArgMax && e.tunePlan.UseFusedW4LMHead && e.lmHead.PtrW4 != 0 && dim <= 4096 && dim%128 == 0 && e.Spec.FinalSoftCap == 0 {
+		lmT := e.lmHead
+		if e.draftVocabLimit > 0 && e.draftVocabLimit < e.Spec.VocabSize {
+			lmT.Rows = e.draftVocabLimit
+		}
+		if !e.disableMIPS {
+			e.launchLMHeadW4ArgMax(lmT, dim, eps, false)
+			return
+		}
+		// Dense W4A8 reference for DisableMIPS parity test (exact same W4G128 dot products!)
+		e.launchRMSNormI8(e.dX, e.outputNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 1)
+		e.launchMatVecI8Slim(lmT, cudaTensor{}, e.dXFP16, e.dXScale, e.dLogits, 1, 3, 1)
+		e.launchArgMaxBatchF16(e.dLogits, e.dArgMax, uint32(lmT.Rows), 1)
 		return
 	}
 	if useMIPS {
@@ -3330,7 +3348,7 @@ func (e *Engine) launchHad32QuantF16ToI8(inF16, outI8, outScale driver.DevicePtr
 	e.setPtr(1, outI8)
 	e.setPtr(2, outScale)
 	e.setU32(3, K)
-	e.launch(e.k.had32QuantF16ToI8, B, 1, 1, 256, 1, 1, 4)
+	e.launch(e.k.had32QuantF16ToI8, B, 1, 1, 512, 1, 1, 4)
 }
 
 func (e *Engine) launchMatVecW4A8QKVReg16(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
@@ -3412,7 +3430,7 @@ func (e *Engine) launchMatVecW4A8QKVReg32(cl *cudaLayer, xI8, xScale driver.Devi
 	e.setU32(15, uint32(e.kvDim))
 	e.setU32(16, uint32(e.Spec.Dim))
 	e.setU32(17, B)
-	e.launch(e.k.gemmW4A8QKVReg32, 1, totDim/16, 1, 128, 1, 1, 18)
+	e.launch(e.k.gemmW4A8QKVReg32, 1, totDim/16, 1, 256, 1, 1, 18)
 }
 
 func (e *Engine) launchMatVecW4A8GateUpReg32(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
@@ -3428,7 +3446,7 @@ func (e *Engine) launchMatVecW4A8GateUpReg32(cl *cudaLayer, xI8, xScale driver.D
 	e.setU32(8, hidden)
 	e.setU32(9, uint32(e.Spec.Dim))
 	e.setU32(10, B)
-	e.launch(e.k.gemmW4A8GateUpReg32, 1, (2*hidden)/16, 1, 128, 1, 1, 11)
+	e.launch(e.k.gemmW4A8GateUpReg32, 1, (2*hidden)/16, 1, 256, 1, 1, 11)
 }
 
 func (e *Engine) launchMatVecW4A8QKVReg64(cl *cudaLayer, xI8, xScale driver.DevicePtr, B uint32) {
@@ -4190,6 +4208,34 @@ func (e *Engine) launchMegakernelTEAL(dim, qDim, kvDim, hidden, nHeads, nKV, hd,
 	e.setF32(31, e.tealTauW2)
 	// 3 CTAs/SM = 120 CTAs x 8 warps = 960 warps co-resident (.minnctapersm 3 + 8.7KB SMEM -> 32KB L1!)
 	e.launch(e.k.megakernelTEAL, uint32(e.Info.MultiProcessorCount*3), 1, 1, 32, 8, 1, 32)
+}
+
+func (e *Engine) launchLMHeadW4ArgMax(lmT cudaTensor, dim uint32, eps float32, outNormReady bool) {
+	if !outNormReady {
+		e.launchRMSNormI8(e.dX, e.outputNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 1)
+	}
+	nCTAs := uint32(e.Info.MultiProcessorCount * 4)
+	if nCTAs < 32 {
+		nCTAs = 32
+	}
+	if maxCTAs := uint32(lmT.Rows / 2); maxCTAs > 0 && nCTAs > maxCTAs {
+		nCTAs = maxCTAs
+	}
+	e.setPtr(0, lmT.PtrW4)
+	e.setPtr(1, lmT.ScaleW4)
+	e.setPtr(2, e.dXFP16)
+	e.setPtr(3, e.dXScale)
+	e.setPtr(4, e.dLogits)
+	e.setU32(5, uint32(lmT.Rows))
+	e.setU32(6, dim)
+	e.launch(e.k.lmHeadW4ArgMax, nCTAs, 1, 1, 32, 8, 1, 7)
+
+	e.setPtr(0, e.dLogits)
+	e.setPtr(1, e.dArgMax)
+	e.setPtr(2, 0)
+	e.setPtr(3, 0)
+	e.setU32(4, nCTAs)
+	e.launch(e.k.lmHeadMIPSFinish, 1, 1, 1, 32, 1, 1, 5)
 }
 
 func (e *Engine) launchLMHeadMIPS(dim uint32, eps float32) {

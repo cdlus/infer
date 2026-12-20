@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 29
+const cudaTunePlanVersion = 30
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -29,9 +29,10 @@ type CUDATunePlan struct {
 	TuneTimeMs float64 `json:"tune_time_ms"`
 	FromCache  bool    `json:"-"`
 
-	// B=1 W4G128 Persistent Megakernel occupancy, B=1 W4A8 Graph toggle, Decoupled MIPS-LM, & Split-K attention crossover
+	// B=1 W4G128 Persistent Megakernel occupancy, B=1 W4A8 Graph toggle, Fused W4 LM-Head / Decoupled MIPS-LM, & Split-K attention crossover
 	W4CTAsPerSM      int    `json:"w4_ctas_per_sm"`
 	UseB1W4A8Graph   bool   `json:"use_b1_w4a8_graph"`
+	UseFusedW4LMHead bool   `json:"use_fused_w4_lmhead"`
 	UseDecoupledMIPS bool   `json:"use_decoupled_mips"`
 	SplitKAttnSeq    uint32 `json:"splitk_attn_seq"`
 
@@ -433,8 +434,8 @@ func (e *Engine) runCombinatorialAutoTune() {
 		neox = 1
 	}
 
-	// --- 0. Empirically compete Monolithic vs Decoupled 40-Reg Exact MIPS-LM ---
-	if e.useMIPSLM && e.Spec.FinalSoftCap == 0 {
+	// --- 0. Empirically compete Monolithic MIPS-LM vs Decoupled MIPS-LM vs Fused Persistent dp4a W4A8 LM-Head ---
+	if e.Spec.FinalSoftCap == 0 && (e.useMIPSLM || (e.useI8Prefill && e.lmHead.PtrW4 != 0 && dim <= 4096 && dim%128 == 0)) {
 		ctrl := e.hCtrl.Int32s()
 		ctrl[0] = 100
 		ctrl[1] = 0
@@ -442,13 +443,29 @@ func (e *Engine) runCombinatorialAutoTune() {
 		_ = driver.MemcpyHtoDAsync(e.dCtrl, e.hCtrl.Ptr, 24, e.stream)
 		e.launchEmbed(e.tokEmb, e.dCtrl, e.dX, dim, e.Spec.EmbedScale, 1)
 		_ = driver.StreamSynchronize(e.stream)
-		// Run once to seed hot ring with real winner, then compete interleaved!
-		e.launchLMHeadMIPSMonolithic(dim, eps)
-		_ = driver.StreamSynchronize(e.stream)
-		e.tunePlan.UseDecoupledMIPS = competeGraphs(1, 5,
-			func(_ *cudaLayer) { e.launchLMHeadMIPSMonolithic(dim, eps) },
-			func(_ *cudaLayer) { e.launchLMHeadMIPSDecoupled(dim, eps) },
-		) == 1
+		if e.useMIPSLM {
+			// Run once to seed hot ring with real winner, then compete interleaved!
+			e.launchLMHeadMIPSMonolithic(dim, eps)
+			_ = driver.StreamSynchronize(e.stream)
+			e.tunePlan.UseDecoupledMIPS = competeGraphs(1, 5,
+				func(_ *cudaLayer) { e.launchLMHeadMIPSMonolithic(dim, eps) },
+				func(_ *cudaLayer) { e.launchLMHeadMIPSDecoupled(dim, eps) },
+			) == 1
+		}
+		if e.useI8Prefill && e.lmHead.PtrW4 != 0 && dim <= 4096 && dim%128 == 0 {
+			baselineLM := func(_ *cudaLayer) {
+				e.launchRMSNormI8(e.dX, e.outputNorm.Ptr, e.dXFP16, e.dXScale, dim, eps, 1)
+				e.launchMatVecI8Slim(e.lmHead, cudaTensor{}, e.dXFP16, e.dXScale, e.dLogits, 1, 3, 1)
+				e.launchArgMaxBatchF16(e.dLogits, e.dArgMax, uint32(e.lmHead.Rows), 1)
+			}
+			if e.useMIPSLM {
+				baselineLM = func(_ *cudaLayer) { e.launchLMHeadMIPS(dim, eps) }
+			}
+			e.tunePlan.UseFusedW4LMHead = competeGraphs(1, 5,
+				baselineLM,
+				func(_ *cudaLayer) { e.launchLMHeadW4ArgMax(e.lmHead, dim, eps, false) },
+			) == 1
+		}
 	}
 
 	// --- 1. Discover optimal B=1 W4G128 Megakernel Occupancy & Split-K Attention Crossover ---
@@ -663,7 +680,7 @@ func (e *Engine) runCombinatorialAutoTune() {
 			modes = append(modes, 2)
 			e.tunePlan.QKV16Mode = modes[competeGraphs(burstLayers, 2, cands...)]
 		}
-		if hidden%16 == 0 && !e.Spec.UseGeGLU {
+		if hidden%16 == 0 && !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
 			e.tunePlan.UseDualGateUp8 = competeGraphs(burstLayers, 2,
 				func(l *cudaLayer) {
 					e.launchMatVecW4A8GateUpReg8(l, e.dXFP16, e.dXScale, 8)

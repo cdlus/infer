@@ -259,6 +259,7 @@ func Load(gf *gguf.File, opts Options) (*Engine, error) {
 	if e.useTEAL {
 		e.buildTEALLMHeadCache()
 	}
+	e.disableMIPS = opts.DisableMIPS
 	if !opts.DisableMIPS && e.dLMColQ == 0 {
 		e.buildLMHeadMIPSCache()
 	}
@@ -587,6 +588,9 @@ func (e *Engine) resolveKernels() error {
 		return err
 	}
 	if e.k.lmHeadMIPSFinish, err = get("lmhead_mips_finish"); err != nil {
+		return err
+	}
+	if e.k.lmHeadW4ArgMax, err = get("lmhead_w4a8_argmax"); err != nil {
 		return err
 	}
 	_ = driver.FuncSetAttribute(e.k.megakernelQ4_K, driver.FuncAttrPreferredSharedMemoryCarveout, 100)
