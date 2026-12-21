@@ -245,22 +245,27 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 		type variant struct {
 			name           string
 			optimizer      string
+			muonSteps      int
 			useINT8TC      bool
 			masterlessFP16 bool
 			lr             float32
 		}
 		variants := []variant{
-			{"v5 AdamW (FP32)", TrainOptAdamW, false, false, 3e-3},
-			{"v6 COAT 8-bit AdamW", TrainOptAdamW8Bit, false, false, 3e-3},
-			{"v6 COAT 8-bit + SR-FP16", TrainOptAdamW8Bit, false, true, 3e-3},
-			{"v6 Adam-mini", TrainOptAdamMini, false, false, 1.5e-3},
-			{"v6 Muon (Newton-Schulz)", TrainOptMuon, false, false, 3e-3},
-			{"v6 Jetfire INT8 TC", TrainOptAdamW, true, false, 3e-3},
+			{"v5 AdamW (FP32)", TrainOptAdamW, 0, false, false, 3e-3},
+			{"v6 COAT 8-bit AdamW", TrainOptAdamW8Bit, 0, false, false, 3e-3},
+			{"v6 COAT 8-bit + SR-FP16", TrainOptAdamW8Bit, 0, false, true, 3e-3},
+			{"v6 Adam-mini", TrainOptAdamMini, 0, false, false, 1.5e-3},
+			{"v6 Muon (NS-5)", TrainOptMuon, 5, false, false, 3e-3},
+			{"v6.5 Muon (PE-3)", TrainOptMuon, 3, false, false, 3e-3},
+			{"v6.5 SMuon 8b (PE-3)", TrainOptMuon8Bit, 3, false, false, 3e-3},
+			{"v6.5 SMuon 8b+SR16", TrainOptMuon8Bit, 3, false, true, 3e-3},
+			{"v6.5 SMuon 8b+INT8", TrainOptMuon8Bit, 3, true, false, 3e-3},
+			{"v6 Jetfire INT8 TC", TrainOptAdamW, 0, true, false, 3e-3},
 		}
 
-		t.Logf("\n%-26s | %7s | %7s | %7s | %7s | %7s | %8s | %8s | %7s",
-			"Variant", "Step1", "Step40", "Step80", "Step110", "Step140", "Step<1.0", "VRAM_MiB", "ms/step")
-		t.Logf("---------------------------+---------+---------+---------+---------+---------+----------+----------+--------")
+		t.Logf("\n%-26s | %7s | %7s | %7s | %7s | %8s | %9s | %8s | %7s",
+			"Variant", "Step1", "Step40", "Step80", "Step140", "Step<1.0", "Time<1(ms)", "VRAM_MiB", "ms/step")
+		t.Logf("---------------------------+---------+---------+---------+---------+----------+-----------+----------+--------")
 
 		for _, v := range variants {
 			cfg := DefaultTrainConfig()
@@ -278,6 +283,7 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 			cfg.LR = v.lr
 			cfg.MinLR = v.lr * 0.1
 			cfg.Optimizer = v.optimizer
+			cfg.MuonSteps = v.muonSteps
 			cfg.UseTensorCores = true
 			cfg.UseINT8TC = v.useINT8TC
 			cfg.MasterlessFP16 = v.masterlessFP16
@@ -287,7 +293,7 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: NewTrainer: %v", v.name, err)
 			}
-			var l1, l40, l80, l110, l140 float32
+			var l1, l40, l80, l140 float32
 			stepUnder1 := -1
 			var stepTimeSum time.Duration
 			var stepTimeCnt int
@@ -309,8 +315,6 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 					l40 = s.Loss
 				case 80:
 					l80 = s.Loss
-				case 110:
-					l110 = s.Loss
 				case steps:
 					l140 = s.Loss
 				}
@@ -320,17 +324,17 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 				t.Fatalf("%s: train failed: %v", v.name, err)
 			}
 
-			// Verify SaveGGUF works even for Masterless SR-FP16!
+			// Verify SaveGGUF works even for Masterless SR-FP16 (both COAT and Super-Muon)!
 			if v.masterlessFP16 {
 				tmpGGUF := filepath.Join(t.TempDir(), "masterless.gguf")
 				if err := tr.SaveGGUF(tmpGGUF, nil, true); err != nil {
 					tr.Close()
-					t.Fatalf("Masterless SaveGGUF failed: %v", err)
+					t.Fatalf("%s Masterless SaveGGUF failed: %v", v.name, err)
 				}
 				gf, err := gguf.Open(tmpGGUF)
 				if err != nil {
 					tr.Close()
-					t.Fatalf("Masterless gguf.Open failed: %v", err)
+					t.Fatalf("%s Masterless gguf.Open failed: %v", v.name, err)
 				}
 				gf.Close()
 				_ = os.Remove(tmpGGUF)
@@ -338,10 +342,11 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 
 			vramMiB := float64(tr.TotalVRAM) / (1 << 20)
 			avgMs := float64(stepTimeSum.Microseconds()) / 1000.0 / float64(max(stepTimeCnt, 1))
+			timeTo1 := float64(stepUnder1) * avgMs
 			tr.Close()
 
-			t.Logf("%-26s | %7.4f | %7.4f | %7.4f | %7.4f | %7.4f | %8d | %8.1f | %7.2f",
-				v.name, l1, l40, l80, l110, l140, stepUnder1, vramMiB, avgMs)
+			t.Logf("%-26s | %7.4f | %7.4f | %7.4f | %7.4f | %8d | %9.1f | %8.1f | %7.2f",
+				v.name, l1, l40, l80, l140, stepUnder1, timeTo1, vramMiB, avgMs)
 			if math.IsNaN(float64(l140)) || math.IsInf(float64(l140), 0) {
 				t.Errorf("%s produced NaN/Inf loss", v.name)
 			}
@@ -370,17 +375,21 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 		type mode struct {
 			name           string
 			optimizer      string
+			muonSteps      int
 			useINT8TC      bool
 			masterlessFP16 bool
 		}
 		modes := []mode{
-			{"v5 AdamW (FP32)", TrainOptAdamW, false, false},
-			{"v6 COAT 8-bit", TrainOptAdamW8Bit, false, false},
-			{"v6 COAT 8b + SR16", TrainOptAdamW8Bit, false, true},
-			{"v6 Adam-mini", TrainOptAdamMini, false, false},
-			{"v6 Muon (NS-5)", TrainOptMuon, false, false},
-			{"v6 INT8 + AdamW", TrainOptAdamW, true, false},
-			{"v6 INT8 + COAT 8b", TrainOptAdamW8Bit, true, false},
+			{"v5 AdamW (FP32)", TrainOptAdamW, 0, false, false},
+			{"v6 COAT 8-bit", TrainOptAdamW8Bit, 0, false, false},
+			{"v6 COAT 8b + SR16", TrainOptAdamW8Bit, 0, false, true},
+			{"v6 Adam-mini", TrainOptAdamMini, 0, false, false},
+			{"v6 Muon (NS-5)", TrainOptMuon, 5, false, false},
+			{"v6.5 Muon (PE-3)", TrainOptMuon, 3, false, false},
+			{"v6.5 SMuon 8b", TrainOptMuon8Bit, 3, false, false},
+			{"v6.5 SMuon 8b+SR16", TrainOptMuon8Bit, 3, false, true},
+			{"v6.5 SMuon 8b+INT8", TrainOptMuon8Bit, 3, true, false},
+			{"v6 INT8 + COAT 8b", TrainOptAdamW8Bit, 0, true, false},
 		}
 
 		for _, wl := range workloads {
@@ -409,6 +418,7 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 				cfg.MaxSeqLen = wl.T
 				cfg.MaxSteps = 100
 				cfg.Optimizer = md.optimizer
+				cfg.MuonSteps = md.muonSteps
 				cfg.UseTensorCores = true
 				cfg.UseINT8TC = md.useINT8TC
 				cfg.MasterlessFP16 = md.masterlessFP16
@@ -458,6 +468,110 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 					t.Fatalf("%s / %s produced NaN/Inf loss", wl.name, md.name)
 				}
 			}
+		}
+	})
+
+	// =========================================================================
+	// 5. Real Wall-Clock Time-to-Target-Loss Race on 81.81M (B=4, T=512)
+	// =========================================================================
+	t.Run("WallClock_TimeToLoss_82M", func(t *testing.T) {
+		const (
+			B          = 4
+			T          = 512
+			V          = 8192
+			maxSteps   = 45
+			targetLoss = float32(2.0)
+		)
+		M := B * T
+		// Multi-pattern structured token stream (deterministic, same across all racers)
+		toks := make([]uint32, M)
+		tgts := make([]int32, M)
+		for i := 0; i < M; i++ {
+			toks[i] = uint32((i*37 + (i/17)*113 + (i%11)*251) % V)
+			tgts[i] = int32((i*37 + (i/17)*113 + (i%11)*251 + 79) % V)
+		}
+
+		type racer struct {
+			name           string
+			optimizer      string
+			muonSteps      int
+			useINT8TC      bool
+			masterlessFP16 bool
+		}
+		racers := []racer{
+			{"v5 AdamW (FP32)", TrainOptAdamW, 0, false, false},
+			{"v6 COAT 8b + SR16", TrainOptAdamW8Bit, 0, false, true},
+			{"v6.5 SMuon 8b+SR16", TrainOptMuon8Bit, 3, false, true},
+			{"v6.5 SMuon 8b+INT8", TrainOptMuon8Bit, 3, true, false},
+		}
+
+		t.Logf("\n=== 81.81M Wall-Clock Race to Loss < %.1f (B=%d, T=%d, V=%d) ===", targetLoss, B, T, V)
+		t.Logf("%-20s | %10s | %10s | %9s | %10s | %9s", "Racer", "Steps<2.0", "Time<2(s)", "ms/step", "Alloc_MiB", "EndLoss")
+		t.Logf("---------------------+------------+------------+-----------+------------+----------")
+
+		for _, r := range racers {
+			cfg := DefaultTrainConfig()
+			cfg.VocabSize = V
+			cfg.Dim = 768
+			cfg.HiddenDim = 2048
+			cfg.NLayers = 12
+			cfg.NHeads = 12
+			cfg.NKVHeads = 4
+			cfg.HeadDim = 64
+			cfg.BatchSize = B
+			cfg.MaxSeqLen = T
+			cfg.MaxSteps = 100
+			cfg.WarmupSteps = 5
+			cfg.LR = 1e-3
+			cfg.MinLR = 1e-4
+			cfg.Optimizer = r.optimizer
+			cfg.MuonSteps = r.muonSteps
+			cfg.UseTensorCores = true
+			cfg.UseINT8TC = r.useINT8TC
+			cfg.MasterlessFP16 = r.masterlessFP16
+			cfg.Seed = 42
+
+			tr, err := NewTrainer(cfg)
+			if err != nil {
+				t.Fatalf("%s: NewTrainer: %v", r.name, err)
+			}
+			vramMiB := float64(tr.TotalVRAM) / (1 << 20)
+
+			var hitStep int = -1
+			var hitSec float64
+			var lastLoss float32
+			var steadySum time.Duration
+			var steadyCnt int
+			tStart := time.Now()
+			for s := 1; s <= maxSteps; s++ {
+				tS := time.Now()
+				tr.ZeroGrad()
+				lastLoss, err = tr.ForwardBackward(toks, tgts, B, T, 1.0)
+				if err != nil {
+					tr.Close()
+					t.Fatalf("%s step %d FB: %v", r.name, s, err)
+				}
+				if _, _, err := tr.Step(); err != nil {
+					tr.Close()
+					t.Fatalf("%s step %d Step: %v", r.name, s, err)
+				}
+				dt := time.Since(tS)
+				if s > 2 {
+					steadySum += dt
+					steadyCnt++
+				}
+				if hitStep < 0 && lastLoss < targetLoss {
+					hitStep = s
+					hitSec = time.Since(tStart).Seconds()
+					break
+				}
+			}
+			avgMs := float64(steadySum.Microseconds()) / 1000.0 / float64(max(steadyCnt, 1))
+			if hitStep < 0 {
+				hitSec = time.Since(tStart).Seconds()
+			}
+			tr.Close()
+			t.Logf("%-20s | %10d | %10.2f | %9.2f | %10.1f | %9.4f", r.name, hitStep, hitSec, avgMs, vramMiB, lastLoss)
 		}
 	})
 }

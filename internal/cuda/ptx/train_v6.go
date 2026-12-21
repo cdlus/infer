@@ -484,7 +484,90 @@ TMN_END:
     ret;
 }
 
-// 2. train_muon_norm_to_f16: X0_f16 = u_f32 / (sqrt(normSq) + 1e-7) (optionally transposed if trans!=0)
+// 1b. train_muon_nesterov_coat8_norm: COAT 8-bit signed-sqrt INT8 momentum for Muon (-75% opt VRAM!)
+//     1 warp (32 threads) per 128-elem group (4 elems/lane) -> ZERO SMEM, ZERO bar.sync!
+//     Dequants m8 -> updates m = beta*m + g*gScale -> writes Nesterov u -> accumulates normSq -> requants m8!
+// Grid: (ceil(N / 512), 1, 1), Block: (128, 1, 1).
+.visible .entry train_muon_nesterov_coat8_norm(
+    .param .u64 p_g,
+    .param .u64 p_m8,
+    .param .u64 p_mScale,
+    .param .u64 p_u,
+    .param .u64 p_normSq,
+    .param .u32 p_N,
+    .param .f32 p_beta,
+    .param .u64 p_scalars // scalars[3] = gradScale
+) {
+    .reg .u64 %pG, %pM8, %pMS, %pU, %pNS, %pSc, %off, %off8, %addr;
+    .reg .u32 %N, %tidx, %wid, %lane, %grp, %i4, %t0, %t1, %pkM;
+    .reg .s32 %s0;
+    .reg .f32 %beta, %gs, %sm, %smInv, %maxM, %sum, %tmp, %mh;
+    .reg .f32 %g<4>, %m<4>, %u<4>, %am<4>;
+    .reg .pred %p0, %pNeg;
+
+    ld.param.u64 %pG, [p_g]; ld.param.u64 %pM8, [p_m8]; ld.param.u64 %pMS, [p_mScale];
+    ld.param.u64 %pU, [p_u]; ld.param.u64 %pNS, [p_normSq];
+    ld.param.u32 %N, [p_N]; ld.param.f32 %beta, [p_beta]; ld.param.u64 %pSc, [p_scalars];
+    ld.global.nc.f32 %gs, [%pSc + 12];
+
+    mov.u32 %tidx, %tid.x; shr.u32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31;
+    mov.u32 %t0, %ctaid.x; shl.b32 %t0, %t0, 2; add.u32 %grp, %t0, %wid;
+    shl.b32 %t0, %grp, 7; setp.ge.u32 %p0, %t0, %N; @%p0 bra TM8_END;
+    shl.b32 %t1, %lane, 2; add.u32 %i4, %t0, %t1;
+
+    mul.wide.u32 %off, %grp, 4; add.u64 %addr, %pMS, %off; ld.global.nc.f32 %sm, [%addr];
+    mul.f32 %smInv, %sm, 0f3c010204; // sm / 127.0
+
+    mov.f32 %maxM, 0f00000000; mov.f32 %sum, 0f00000000;
+    mov.f32 %am0, 0f00000000; mov.f32 %am1, 0f00000000; mov.f32 %am2, 0f00000000; mov.f32 %am3, 0f00000000;
+    mov.f32 %m0, 0f00000000; mov.f32 %m1, 0f00000000; mov.f32 %m2, 0f00000000; mov.f32 %m3, 0f00000000;
+
+    setp.ge.u32 %p0, %i4, %N; @%p0 bra TM8_RED;
+    mul.wide.u32 %off, %i4, 4;
+    add.u64 %addr, %pG, %off; ld.global.nc.v4.f32 {%g0, %g1, %g2, %g3}, [%addr];
+    cvt.u64.u32 %off8, %i4;
+    add.u64 %addr, %pM8, %off8; ld.global.u32 %pkM, [%addr];
+`)
+	for j := 0; j < 4; j++ {
+		shift := j * 8
+		fmt.Fprintf(b, `    shl.b32 %%t0, %%pkM, %d; shr.s32 %%s0, %%t0, 24; cvt.rn.f32.s32 %%tmp, %%s0;
+    mul.f32 %%tmp, %%tmp, %%smInv; abs.f32 %%mh, %%tmp; mul.f32 %%m%d, %%tmp, %%mh;
+    mul.f32 %%g%d, %%g%d, %%gs;
+    fma.rn.f32 %%m%d, %%beta, %%m%d, %%g%d;
+    fma.rn.f32 %%u%d, %%beta, %%m%d, %%g%d;
+    fma.rn.f32 %%sum, %%u%d, %%u%d, %%sum;
+    abs.f32 %%tmp, %%m%d; sqrt.approx.f32 %%am%d, %%tmp; max.f32 %%maxM, %%maxM, %%am%d;
+`, 24-shift, j, j, j, j, j, j, j, j, j, j, j, j, j, j)
+	}
+	b.WriteString(`    add.u64 %addr, %pU, %off; st.global.v4.f32 [%addr], {%u0, %u1, %u2, %u3};
+
+TM8_RED:
+`)
+	warpReduceSumF32(b, "%sum", "%tmp")
+	warpReduceMaxF32(b, "%maxM", "%tmp")
+	b.WriteString(`    max.f32 %sm, %maxM, 0f24000000;
+    setp.eq.u32 %p0, %lane, 0;
+    @%p0 red.global.add.f32 [%pNS], %sum;
+    @%p0 mul.wide.u32 %off, %grp, 4; @%p0 add.u64 %addr, %pMS, %off; @%p0 st.global.f32 [%addr], %sm;
+    div.approx.f32 %smInv, 0f42fe0000, %sm;
+
+    setp.ge.u32 %p0, %i4, %N; @%p0 bra TM8_END;
+    mov.u32 %pkM, 0;
+`)
+	for j := 0; j < 4; j++ {
+		shift := j * 8
+		fmt.Fprintf(b, `    mul.f32 %%tmp, %%am%d, %%smInv; setp.lt.f32 %%pNeg, %%m%d, 0f00000000; @%%pNeg neg.f32 %%tmp, %%tmp;
+    cvt.rni.s32.f32 %%s0, %%tmp; min.s32 %%s0, %%s0, 127; max.s32 %%s0, %%s0, -127;
+    and.b32 %%t0, %%s0, 255; shl.b32 %%t0, %%t0, %d; or.b32 %%pkM, %%pkM, %%t0;
+`, j, j, shift)
+	}
+	b.WriteString(`    cvt.u64.u32 %off8, %i4; add.u64 %addr, %pM8, %off8; st.global.u32 [%addr], %pkM;
+TM8_END:
+    ret;
+}
+
+// 2. train_muon_norm_to_f16: 128-bit vectorized X0_f16 = u_f32 / (1.01 * sqrt(normSq) + 1e-7)!
+//    (Polar Express 1.01 safety cushion guarantees ||X0||_2 < 1.0 in FP16; transpose uses SMEM train_transpose_f16!)
 .visible .entry train_muon_norm_to_f16(
     .param .u64 p_u,
     .param .u64 p_x16,
@@ -493,31 +576,44 @@ TMN_END:
     .param .u32 p_C,
     .param .u32 p_trans
 ) {
-    .reg .u64 %pU, %pX, %pNS, %off, %addr;
-    .reg .u32 %R, %C, %trans, %N, %i, %r, %c, %u0, %u1, %tidx;
-    .reg .f32 %ns, %inv, %v;
-    .reg .b16 %h0;
+    .reg .u64 %pU, %pX, %pNS, %off, %off16, %addr;
+    .reg .u32 %R, %C, %trans, %N, %i, %i4, %r, %c, %u0, %u1, %tidx;
+    .reg .f32 %ns, %inv, %v<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %pk0, %pk1;
     .reg .pred %p0, %pT;
 
     ld.param.u64 %pU, [p_u]; ld.param.u64 %pX, [p_x16]; ld.param.u64 %pNS, [p_normSq];
     ld.param.u32 %R, [p_R]; ld.param.u32 %C, [p_C]; ld.param.u32 %trans, [p_trans];
     mul.lo.u32 %N, %R, %C;
-    mov.u32 %u0, %ctaid.x; mov.u32 %u1, %ntid.x; mov.u32 %tidx, %tid.x;
-    mad.lo.u32 %i, %u0, %u1, %tidx;
-    setp.ge.u32 %p0, %i, %N; @%p0 bra TMX_END;
-
     ld.global.nc.f32 %ns, [%pNS];
-    sqrt.rn.f32 %ns, %ns; add.f32 %ns, %ns, 0f33d6bf95; // + 1e-7
+    sqrt.rn.f32 %ns, %ns; mul.f32 %ns, %ns, 0f3f8147ae; // * 1.01 Polar Express safety cushion
+    add.f32 %ns, %ns, 0f33d6bf95; // + 1e-7
     rcp.rn.f32 %inv, %ns;
 
-    mul.wide.u32 %off, %i, 4; add.u64 %addr, %pU, %off; ld.global.nc.f32 %v, [%addr];
-    mul.f32 %v, %v, %inv; cvt.rn.f16.f32 %h0, %v;
-
+    mov.u32 %u0, %ctaid.x; mov.u32 %u1, %ntid.x; mov.u32 %tidx, %tid.x;
+    mad.lo.u32 %i, %u0, %u1, %tidx;
     setp.ne.u32 %pT, %trans, 0;
     @%pT bra TMX_TR;
-    mul.wide.u32 %off, %i, 2; add.u64 %addr, %pX, %off; st.global.b16 [%addr], %h0;
+
+    // 128-bit coalesced v4.f32 -> v2.b32 fast path (4 elems/thread!)
+    shl.b32 %i4, %i, 2;
+    setp.ge.u32 %p0, %i4, %N; @%p0 bra TMX_END;
+    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pU, %off;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%addr];
+    mul.f32 %v0, %v0, %inv; cvt.rn.f16.f32 %h0, %v0;
+    mul.f32 %v1, %v1, %inv; cvt.rn.f16.f32 %h1, %v1;
+    mul.f32 %v2, %v2, %inv; cvt.rn.f16.f32 %h2, %v2;
+    mul.f32 %v3, %v3, %inv; cvt.rn.f16.f32 %h3, %v3;
+    mov.b32 %pk0, {%h0, %h1}; mov.b32 %pk1, {%h2, %h3};
+    mul.wide.u32 %off16, %i4, 2; add.u64 %addr, %pX, %off16;
+    st.global.v2.b32 [%addr], {%pk0, %pk1};
     bra TMX_END;
+
 TMX_TR:
+    setp.ge.u32 %p0, %i, %N; @%p0 bra TMX_END;
+    mul.wide.u32 %off, %i, 4; add.u64 %addr, %pU, %off; ld.global.nc.f32 %v0, [%addr];
+    mul.f32 %v0, %v0, %inv; cvt.rn.f16.f32 %h0, %v0;
     div.u32 %r, %i, %C; rem.u32 %c, %i, %C;
     mad.lo.u32 %u0, %c, %R, %r; mul.wide.u32 %off, %u0, 2; add.u64 %addr, %pX, %off; st.global.b16 [%addr], %h0;
 TMX_END:
@@ -572,7 +668,8 @@ TMA_END:
     ret;
 }
 
-// 4. train_muon_apply_f32: W = W*(1 - lr*wd) - (lr * rmsScale) * X5_f16 (supports transpose back + optional w16!)
+// 4. train_muon_apply_f32: 128-bit vectorized W = W*(1 - lr*wd) - (lr * rmsScale) * X_f16!
+//    Supports FP32 master weights (p_w != 0, + optional w16) AND Masterless Philox SR-FP16 (p_w == 0)!
 .visible .entry train_muon_apply_f32(
     .param .u64 p_w,
     .param .u64 p_w16,
@@ -582,41 +679,99 @@ TMA_END:
     .param .u32 p_trans,
     .param .u64 p_scalars, // scalars[0] = lr
     .param .f32 p_wd,
-    .param .f32 p_rmsScale // Moonshot 0.2 * sqrt(max(R, C))
+    .param .f32 p_rmsScale,// Moonshot 0.2 * sqrt(max(R, C))
+    .param .u32 p_srSeed   // Philox seed for Masterless SR-FP16 (when p_w == 0)
 ) {
     .reg .u64 %pW, %pW16, %pX, %pSc, %off, %off16, %addr;
-    .reg .u32 %R, %C, %trans, %N, %i, %r, %c, %u0, %u1, %tidx;
-    .reg .f32 %lr, %wd, %rmsSc, %wdMul, %nlrSc, %w, %xv;
-    .reg .b16 %h0;
-    .reg .pred %p0, %pW16ok, %pT;
+    .reg .u32 %R, %C, %trans, %N, %i, %i4, %r, %c, %u0, %u1, %tidx, %srSeed;
+    .reg .u32 %c0, %c1, %c2, %c3, %k0, %k1, %hi0, %lo0, %hi1, %lo1, %bits, %sign, %mag, %rnd;
+    .reg .f32 %lr, %wd, %rmsSc, %wdMul, %nlrSc, %w<4>, %xv<4>;
+    .reg .b16 %h<4>;
+    .reg .b32 %pk0, %pk1;
+    .reg .pred %p0, %pW32, %pW16ok, %pT, %pNorm;
 
     ld.param.u64 %pW, [p_w]; ld.param.u64 %pW16, [p_w16]; ld.param.u64 %pX, [p_x16];
     ld.param.u32 %R, [p_R]; ld.param.u32 %C, [p_C]; ld.param.u32 %trans, [p_trans];
     ld.param.u64 %pSc, [p_scalars]; ld.global.nc.f32 %lr, [%pSc];
     ld.param.f32 %wd, [p_wd]; ld.param.f32 %rmsSc, [p_rmsScale];
+    ld.param.u32 %srSeed, [p_srSeed];
 
     mul.lo.u32 %N, %R, %C;
     mov.u32 %u0, %ctaid.x; mov.u32 %u1, %ntid.x; mov.u32 %tidx, %tid.x;
     mad.lo.u32 %i, %u0, %u1, %tidx;
-    setp.ge.u32 %p0, %i, %N; @%p0 bra TMW_END;
-
+    setp.ne.u64 %pW32, %pW, 0;
     setp.ne.u64 %pW16ok, %pW16, 0;
     setp.ne.u32 %pT, %trans, 0;
     mul.f32 %wdMul, %lr, %wd; sub.f32 %wdMul, 0f3f800000, %wdMul;
     mul.f32 %nlrSc, %lr, %rmsSc; neg.f32 %nlrSc, %nlrSc;
 
-    mul.wide.u32 %off, %i, 4; add.u64 %addr, %pW, %off; ld.global.f32 %w, [%addr];
-    @%pT bra TMW_TR;
-    mul.wide.u32 %off16, %i, 2; bra TMW_LDX;
-TMW_TR:
+    @%pT bra TMW_SCALAR;
+    // 128-bit coalesced v4 fast path (4 elems/thread, zero div/rem!)
+    shl.b32 %i4, %i, 2;
+    setp.ge.u32 %p0, %i4, %N; @%p0 bra TMW_END;
+
+    mul.wide.u32 %off16, %i4, 2;
+    add.u64 %addr, %pX, %off16; ld.global.nc.v2.b32 {%pk0, %pk1}, [%addr];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    cvt.f32.f16 %xv0, %h0; cvt.f32.f16 %xv1, %h1; cvt.f32.f16 %xv2, %h2; cvt.f32.f16 %xv3, %h3;
+
+    @!%pW32 bra TMW_LD_W16;
+    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pW, %off;
+    ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%addr];
+    mul.f32 %w0, %w0, %wdMul; fma.rn.f32 %w0, %nlrSc, %xv0, %w0;
+    mul.f32 %w1, %w1, %wdMul; fma.rn.f32 %w1, %nlrSc, %xv1, %w1;
+    mul.f32 %w2, %w2, %wdMul; fma.rn.f32 %w2, %nlrSc, %xv2, %w2;
+    mul.f32 %w3, %w3, %wdMul; fma.rn.f32 %w3, %nlrSc, %xv3, %w3;
+    st.global.v4.f32 [%addr], {%w0, %w1, %w2, %w3};
+    @!%pW16ok bra TMW_END;
+    cvt.rn.f16.f32 %h0, %w0; cvt.rn.f16.f32 %h1, %w1; mov.b32 %pk0, {%h0, %h1};
+    cvt.rn.f16.f32 %h2, %w2; cvt.rn.f16.f32 %h3, %w3; mov.b32 %pk1, {%h2, %h3};
+    add.u64 %addr, %pW16, %off16; st.global.v2.b32 [%addr], {%pk0, %pk1};
+    bra TMW_END;
+
+TMW_LD_W16:
+    // Masterless SR-FP16 Muon: load w16 -> FP32 update -> Philox-4x32-4 stochastic rounding -> store w16!
+    add.u64 %addr, %pW16, %off16; ld.global.v2.b32 {%pk0, %pk1}, [%addr];
+    mov.b32 {%h0, %h1}, %pk0; mov.b32 {%h2, %h3}, %pk1;
+    cvt.f32.f16 %w0, %h0; cvt.f32.f16 %w1, %h1; cvt.f32.f16 %w2, %h2; cvt.f32.f16 %w3, %h3;
+    mul.f32 %w0, %w0, %wdMul; fma.rn.f32 %w0, %nlrSc, %xv0, %w0;
+    mul.f32 %w1, %w1, %wdMul; fma.rn.f32 %w1, %nlrSc, %xv1, %w1;
+    mul.f32 %w2, %w2, %wdMul; fma.rn.f32 %w2, %nlrSc, %xv2, %w2;
+    mul.f32 %w3, %w3, %wdMul; fma.rn.f32 %w3, %nlrSc, %xv3, %w3;
+    mov.u32 %c0, %i4; mov.u32 %c1, %srSeed; xor.b32 %c2, %i4, 0x517cc1b7; xor.b32 %c3, %srSeed, 0x9e3779b9;
+    mov.u32 %k0, %srSeed; xor.b32 %k1, %srSeed, 0xbb67ae85;
+`)
+	for r := 0; r < 4; r++ {
+		b.WriteString(`    mul.lo.u32 %lo0, %c0, 0xd2511f53; mul.hi.u32 %hi0, %c0, 0xd2511f53;
+    mul.lo.u32 %lo1, %c2, 0xcd9e8d57; mul.hi.u32 %hi1, %c2, 0xcd9e8d57;
+    xor.b32 %c0, %hi1, %c1; xor.b32 %c0, %c0, %k0; mov.u32 %c1, %lo1;
+    xor.b32 %c2, %hi0, %c3; xor.b32 %c2, %c2, %k1; mov.u32 %c3, %lo0;
+    add.u32 %k0, %k0, 0x9e3779b9; add.u32 %k1, %k1, 0xbb67ae85;
+`)
+	}
+	for j := 0; j < 4; j++ {
+		fmt.Fprintf(b, `    mov.b32 %%bits, %%w%d; and.b32 %%sign, %%bits, 0x80000000; and.b32 %%mag, %%bits, 0x7fffffff;
+    setp.ge.u32 %%pNorm, %%mag, 0x38800000; setp.lt.u32 %%p0, %%mag, 0x477fe000; and.pred %%pNorm, %%pNorm, %%p0;
+    and.b32 %%rnd, %%c%d, 0x1fff;
+    @%%pNorm add.u32 %%mag, %%mag, %%rnd; @%%pNorm and.b32 %%mag, %%mag, 0xffffe000;
+    @%%pNorm or.b32 %%bits, %%sign, %%mag; @%%pNorm mov.b32 %%w%d, %%bits;
+    cvt.rn.f16.f32 %%h%d, %%w%d;
+`, j, j, j, j, j)
+	}
+	b.WriteString(`    mov.b32 %pk0, {%h0, %h1}; mov.b32 %pk1, {%h2, %h3};
+    add.u64 %addr, %pW16, %off16; st.global.v2.b32 [%addr], {%pk0, %pk1};
+    bra TMW_END;
+
+TMW_SCALAR:
+    setp.ge.u32 %p0, %i, %N; @%p0 bra TMW_END;
+    mul.wide.u32 %off, %i, 4; add.u64 %addr, %pW, %off; ld.global.f32 %w0, [%addr];
     div.u32 %r, %i, %C; rem.u32 %c, %i, %C;
     mad.lo.u32 %u0, %c, %R, %r; mul.wide.u32 %off16, %u0, 2;
-TMW_LDX:
-    add.u64 %addr, %pX, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %xv, %h0;
-    mul.f32 %w, %w, %wdMul; fma.rn.f32 %w, %nlrSc, %xv, %w;
-    add.u64 %addr, %pW, %off; st.global.f32 [%addr], %w;
+    add.u64 %addr, %pX, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %xv0, %h0;
+    mul.f32 %w0, %w0, %wdMul; fma.rn.f32 %w0, %nlrSc, %xv0, %w0;
+    add.u64 %addr, %pW, %off; st.global.f32 [%addr], %w0;
     @!%pW16ok bra TMW_END;
-    cvt.rn.f16.f32 %h0, %w;
+    cvt.rn.f16.f32 %h0, %w0;
     mul.wide.u32 %off16, %i, 2; add.u64 %addr, %pW16, %off16; st.global.b16 [%addr], %h0;
 TMW_END:
     ret;

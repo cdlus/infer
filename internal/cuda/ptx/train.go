@@ -63,6 +63,7 @@ var AllTrainKernelNames = []string{
 	"train_adamw_coat8_ptr",
 	"train_adam_mini_ptr",
 	"train_muon_nesterov_norm",
+	"train_muon_nesterov_coat8_norm",
 	"train_muon_norm_to_f16",
 	"train_muon_axpby_f16",
 	"train_muon_apply_f32",

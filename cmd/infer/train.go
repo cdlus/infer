@@ -35,11 +35,12 @@ func runTrainCommand(args []string) {
 	wd := fs.Float64("wd", 0.1, "AdamW decoupled weight decay (2D weights only)")
 	gradClip := fs.Float64("grad-clip", 1.0, "Global L2 gradient norm clipping threshold")
 	tieEmb := fs.Bool("tie-emb", true, "Tie token_embd.weight and output.weight")
-	optimizer := fs.String("optimizer", cudaruntime.TrainOptAdamW, "Optimizer: adamw (default), adamw8bit (COAT -75% opt VRAM), adam-mini (-50% opt VRAM), muon (Newton-Schulz)")
+	optimizer := fs.String("optimizer", cudaruntime.TrainOptAdamW, "Optimizer: adamw, adamw8bit (COAT), adam-mini, muon (Polar Express), or muon8bit (Super-Muon 8-bit)")
 	muonLR := fs.Float64("muon-lr", 0, "Optional peak LR override for Muon 2D matrices (0 = same as -lr via Moonlight RMS scaling)")
+	muonSteps := fs.Int("muon-steps", 3, "Polar Express / NS iterations for Muon (3 = PE-3 default, 4 = PE-4, 5 = NS-5)")
 	useTC := fs.Bool("tc", true, "Use FP16 Tensor Core GEMMs with FP32 master weights & accumulation")
 	useINT8TC := fs.Bool("int8-tc", false, "Use Jetfire/SwitchBack 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX")
-	masterlessFP16 := fs.Bool("masterless-fp16", false, "With -optimizer=adamw8bit: drop FP32 master weights on 2D layers via Philox SR-FP16")
+	masterlessFP16 := fs.Bool("masterless-fp16", false, "With adamw8bit/muon/muon8bit: drop FP32 master weights on 2D layers via Philox SR-FP16")
 	exportF16 := fs.Bool("export-f16", true, "Export 2D weights as FP16 in GGUF (1D norms always F32; false = F32 weights)")
 	logEvery := fs.Int("log-every", 10, "Log training loss/speed every N steps")
 	saveEvery := fs.Int("save-every", 0, "Optional periodic GGUF checkpoint save interval (0 = save only at end)")
@@ -111,6 +112,7 @@ func runTrainCommand(args []string) {
 	cfg.TieEmbeddings = *tieEmb
 	cfg.Optimizer = *optimizer
 	cfg.MuonLR = float32(*muonLR)
+	cfg.MuonSteps = *muonSteps
 	cfg.UseTensorCores = *useTC
 	cfg.UseINT8TC = *useINT8TC
 	cfg.MasterlessFP16 = *masterlessFP16

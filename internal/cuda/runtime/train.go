@@ -90,7 +90,8 @@ const (
 	TrainOptAdamW     = "adamw"     // Standard decoupled FP32 AdamW (default)
 	TrainOptAdamW8Bit = "adamw8bit" // COAT (ICLR 2025): 8-bit dynamic-range-expanded AdamW (-75% opt VRAM!)
 	TrainOptAdamMini  = "adam-mini" // Adam-mini (2024): block-shared 2nd moment (-50% opt VRAM!)
-	TrainOptMuon      = "muon"      // Muon (Moonshot 2025): Nesterov + 5-step Newton-Schulz on 2D hidden weights
+	TrainOptMuon      = "muon"      // Muon (Moonshot 2025 + Polar Express): Nesterov + optimal minimax NS on 2D hidden weights
+	TrainOptMuon8Bit  = "muon8bit"  // Super-Muon: Polar Express + COAT 8-bit signed-sqrt INT8 momentum (1.03 B/param!)
 )
 
 // TrainConfig specifies architecture and optimization hyperparameters for from-scratch
@@ -113,10 +114,11 @@ type TrainConfig struct {
 	TieEmbeddings bool // Share token_embd.weight and output.weight (default true)
 
 	// Optimization
-	Optimizer      string  // "adamw" (default), "adamw8bit" (COAT), "adam-mini", or "muon"
+	Optimizer      string  // "adamw" (default), "adamw8bit" (COAT), "adam-mini", "muon", or "muon8bit" (Super-Muon)
 	LR             float32
 	MinLR          float32
 	MuonLR         float32 // Optional override peak LR for Muon 2D matrices (0 = same as LR via Moonlight RMS scaling)
+	MuonSteps      int     // Polar Express / NS iterations for Muon (default 3 = Polar Express PE-3; supports 3, 4, 5)
 	WarmupSteps    int
 	MaxSteps       int
 	GradAccumSteps int
@@ -234,9 +236,18 @@ func (c *TrainConfig) normalize() error {
 		c.Optimizer = TrainOptAdamW
 	}
 	switch c.Optimizer {
-	case TrainOptAdamW, TrainOptAdamW8Bit, TrainOptAdamMini, TrainOptMuon:
+	case TrainOptAdamW, TrainOptAdamW8Bit, TrainOptAdamMini, TrainOptMuon, TrainOptMuon8Bit:
 	default:
-		return fmt.Errorf("train: unknown Optimizer %q (want adamw, adamw8bit, adam-mini, muon)", c.Optimizer)
+		return fmt.Errorf("train: unknown Optimizer %q (want adamw, adamw8bit, adam-mini, muon, muon8bit)", c.Optimizer)
+	}
+	if c.MuonSteps <= 0 {
+		c.MuonSteps = 3 // Polar Express PE-3 (3x tighter than fixed NS-5 in 40% fewer GEMMs!)
+	}
+	if c.MuonSteps < 3 {
+		c.MuonSteps = 3
+	}
+	if c.MuonSteps > 5 {
+		c.MuonSteps = 5
 	}
 	return nil
 }
@@ -371,6 +382,7 @@ type Trainer struct {
 	fnAdamWCOAT8        driver.Function
 	fnAdamMini          driver.Function
 	fnMuonMomNorm       driver.Function
+	fnMuonMomCOAT8      driver.Function
 	fnMuonNormToF16     driver.Function
 	fnMuonAxpbyF16      driver.Function
 	fnMuonApplyF32      driver.Function
@@ -536,7 +548,9 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 	fp16FullOK := fp16ActOK && lmFast16OK && cfg.UseTensorCores && cfg.HeadDim == 64
 	int8TCOK := cfg.UseINT8TC && fp16FullOK && maxM >= 128 &&
 		cfg.Dim%64 == 0 && cfg.HiddenDim%64 == 0 && qDim%64 == 0 && kvDim%64 == 0
-	masterlessOK := cfg.MasterlessFP16 && fp16FullOK && cfg.Optimizer == TrainOptAdamW8Bit && !int8TCOK
+	masterlessOK := cfg.MasterlessFP16 && fp16FullOK &&
+		(cfg.Optimizer == TrainOptAdamW8Bit || cfg.Optimizer == TrainOptMuon || cfg.Optimizer == TrainOptMuon8Bit) &&
+		!int8TCOK
 
 	gradScaleInit := float32(1.0)
 	if cfg.UseTensorCores {
@@ -710,6 +724,29 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 				o.vOff = optBytes
 				optBytes += nb4
 			}
+		case TrainOptMuon8Bit:
+			o.hasCOAT = true
+			nGrp := (n + 127) / 128
+			if isHidden2D && tr.useFP16Full {
+				// Super-Muon 8-bit: ONLY signed-sqrt INT8 momentum m8 + group scales = 1.03 B/param!
+				o.isMuon = true
+				o.hasV = false
+				o.mOff = optBytes
+				optBytes += align256(uint64(n))
+				o.mScOff = optBytes
+				optBytes += align256(uint64(nGrp) * 4)
+			} else {
+				// Embeddings & 1D norms use COAT 8-bit AdamW (2.06 B/param!)
+				o.hasV = true
+				o.mOff = optBytes
+				optBytes += align256(uint64(n))
+				o.vOff = optBytes
+				optBytes += align256(uint64(n))
+				o.mScOff = optBytes
+				optBytes += align256(uint64(nGrp) * 4)
+				o.vScOff = optBytes
+				optBytes += align256(uint64(nGrp) * 4)
+			}
 		default: // TrainOptAdamW
 			o.hasV = true
 			o.mOff = optBytes
@@ -763,7 +800,9 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		}
 		if o.hasCOAT {
 			tp.mScale = tr.dOptSlab + driver.DevicePtr(o.mScOff)
-			tp.vScale = tr.dOptSlab + driver.DevicePtr(o.vScOff)
+			if o.hasV {
+				tp.vScale = tr.dOptSlab + driver.DevicePtr(o.vScOff)
+			}
 		}
 		*sp.dst = tp
 		tr.params = append(tr.params, tp)
@@ -942,6 +981,7 @@ func (tr *Trainer) resolveKernels() error {
 		{"train_adamw_coat8_ptr", &tr.fnAdamWCOAT8},
 		{"train_adam_mini_ptr", &tr.fnAdamMini},
 		{"train_muon_nesterov_norm", &tr.fnMuonMomNorm},
+		{"train_muon_nesterov_coat8_norm", &tr.fnMuonMomCOAT8},
 		{"train_muon_norm_to_f16", &tr.fnMuonNormToF16},
 		{"train_muon_axpby_f16", &tr.fnMuonAxpbyF16},
 		{"train_muon_apply_f32", &tr.fnMuonApplyF32},
@@ -1132,7 +1172,8 @@ func (tr *Trainer) allocActivations() error {
 
 		// v6 Phase Muon: ONLY live during Step(), aliased directly from offset 0 (0 extra VRAM!)
 		var offMX0, offMX1, offMA, offMA2, offMB, offMBX uint64
-		if tr.Cfg.Optimizer == TrainOptMuon {
+		isMuonOpt := tr.Cfg.Optimizer == TrainOptMuon || tr.Cfg.Optimizer == TrainOptMuon8Bit
+		if isMuonOpt {
 			maxMat := max(H*D, max(tr.qDim*D, tr.kvDim*D))
 			maxR := max(D, max(tr.qDim, tr.kvDim))
 			if H < maxR {
@@ -1175,7 +1216,7 @@ func (tr *Trainer) allocActivations() error {
 			tr.dTmpWI8T = base + driver.DevicePtr(offWI8T)
 			tr.dTmpWScT = base + driver.DevicePtr(offWScT)
 		}
-		if tr.Cfg.Optimizer == TrainOptMuon {
+		if isMuonOpt {
 			tr.dMuonU = base
 			tr.dMuonX0 = base + driver.DevicePtr(offMX0)
 			tr.dMuonX1 = base + driver.DevicePtr(offMX1)
@@ -2651,7 +2692,7 @@ func (tr *Trainer) Step() (float32, float32, error) {
 	if err := driver.MemcpyHtoDAsync(tr.dAdamScalars, unsafe.Pointer(&scalars[0]), 16, tr.stream); err != nil {
 		return lr, gradNorm, err
 	}
-	if tr.Cfg.Optimizer == TrainOptMuon {
+	if tr.Cfg.Optimizer == TrainOptMuon || tr.Cfg.Optimizer == TrainOptMuon8Bit {
 		muonLR := lr
 		if tr.Cfg.MuonLR > 0 && tr.Cfg.LR > 0 {
 			muonLR = lr * (tr.Cfg.MuonLR / tr.Cfg.LR)
@@ -2659,6 +2700,33 @@ func (tr *Trainer) Step() (float32, float32, error) {
 		mScalars := [4]float32{muonLR, 0, 0, gradScale}
 		if err := driver.MemcpyHtoDAsync(tr.dMuonScalars, unsafe.Pointer(&mScalars[0]), 16, tr.stream); err != nil {
 			return lr, gradNorm, err
+		}
+	}
+
+	// Polar Express optimal minimax degree-5 coefficients (arXiv:2505.16932, safety=1.01)
+	type poly3 struct{ a, b, c float32 }
+	var peCoeffs []poly3
+	switch tr.Cfg.MuonSteps {
+	case 3: // PE-3 (l0=0.02): 3x tighter than fixed NS-5 in 40% fewer GEMMs!
+		peCoeffs = []poly3{
+			{7.6346230, -21.4633925, 15.4601214},
+			{3.1834416, -2.3402598, 0.4769698},
+			{2.2183078, -1.5939896, 0.4107479},
+		}
+	case 4: // PE-4 (l0=0.01): +/-1.3% error across [0.01, 1.0] in 20% fewer GEMMs!
+		peCoeffs = []poly3{
+			{8.0132362, -22.9257570, 16.5994148},
+			{3.6005798, -2.6418753, 0.5105054},
+			{2.6349505, -1.9190067, 0.4306490},
+			{1.9561716, -1.3375077, 0.3838527},
+		}
+	default: // Fixed 5-step Moonshot NS-5
+		peCoeffs = []poly3{
+			{3.4445, -4.7750, 2.0315},
+			{3.4445, -4.7750, 2.0315},
+			{3.4445, -4.7750, 2.0315},
+			{3.4445, -4.7750, 2.0315},
+			{3.4445, -4.7750, 2.0315},
 		}
 	}
 
@@ -2722,75 +2790,125 @@ func (tr *Trainer) Step() (float32, float32, error) {
 					_ = tr.launch(tr.fnAdamWV4F16Ptr, blocks, 1, 1, 256, 1, 1, 11)
 				}
 
-			case TrainOptMuon:
+			case TrainOptMuon, TrainOptMuon8Bit:
 				if p.isMuon {
 					R := int(p.dims[1])
 					C := int(p.dims[0])
-					// 1. Nesterov momentum + Frobenius norm^2 into dNormSq
+					// 1. Nesterov momentum (FP32 or COAT 8-bit signed-sqrt INT8!) + Frobenius norm^2
 					_ = driver.MemsetD32Async(tr.dNormSq, 0, 1, tr.stream)
-					nb := uint32(((p.numElems+3)/4 + 255) / 256)
-					if nb > 256 {
-						nb = 256
+					if tr.Cfg.Optimizer == TrainOptMuon8Bit {
+						nb8 := uint32((p.numElems + 511) / 512)
+						if nb8 == 0 {
+							nb8 = 1
+						}
+						tr.kargs.Vals[0] = uint64(p.g)
+						tr.kargs.Vals[1] = uint64(p.m)
+						tr.kargs.Vals[2] = uint64(p.mScale)
+						tr.kargs.Vals[3] = uint64(tr.dMuonU)
+						tr.kargs.Vals[4] = uint64(tr.dNormSq)
+						tr.kargs.Vals[5] = uint64(uint32(p.numElems))
+						tr.kargs.Vals[6] = uint64(math.Float32bits(0.95))
+						tr.kargs.Vals[7] = uint64(tr.dAdamScalars)
+						_ = tr.launch(tr.fnMuonMomCOAT8, nb8, 1, 1, 128, 1, 1, 8)
+					} else {
+						nb := uint32(((p.numElems+3)/4 + 255) / 256)
+						if nb > 256 {
+							nb = 256
+						}
+						if nb == 0 {
+							nb = 1
+						}
+						tr.kargs.Vals[0] = uint64(p.g)
+						tr.kargs.Vals[1] = uint64(p.m)
+						tr.kargs.Vals[2] = uint64(tr.dMuonU)
+						tr.kargs.Vals[3] = uint64(tr.dNormSq)
+						tr.kargs.Vals[4] = uint64(uint32(p.numElems))
+						tr.kargs.Vals[5] = uint64(math.Float32bits(0.95))
+						tr.kargs.Vals[6] = uint64(tr.dAdamScalars)
+						_ = tr.launch(tr.fnMuonMomNorm, nb, 1, 1, 256, 1, 1, 7)
 					}
-					if nb == 0 {
-						nb = 1
-					}
-					tr.kargs.Vals[0] = uint64(p.g)
-					tr.kargs.Vals[1] = uint64(p.m)
-					tr.kargs.Vals[2] = uint64(tr.dMuonU)
-					tr.kargs.Vals[3] = uint64(tr.dNormSq)
-					tr.kargs.Vals[4] = uint64(uint32(p.numElems))
-					tr.kargs.Vals[5] = uint64(math.Float32bits(0.95))
-					tr.kargs.Vals[6] = uint64(tr.dAdamScalars)
-					_ = tr.launch(tr.fnMuonMomNorm, nb, 1, 1, 256, 1, 1, 7)
 
-					// 2. Normalize u -> X0 [r, c] FP16 (transpose if R > C so r <= c)
-					trans := uint32(0)
+					// 2. 128-bit vectorized normalize u -> X0 [r, c] FP16 (+ SMEM transpose if R > C!)
 					r, c := R, C
-					if R > C {
-						trans = 1
-						r, c = C, R
+					vecBlocks := uint32(((p.numElems+3)/4 + 255) / 256)
+					if vecBlocks == 0 {
+						vecBlocks = 1
 					}
-					tr.kargs.Vals[0] = uint64(tr.dMuonU)
-					tr.kargs.Vals[1] = uint64(tr.dMuonX0)
-					tr.kargs.Vals[2] = uint64(tr.dNormSq)
-					tr.kargs.Vals[3] = uint64(uint32(R))
-					tr.kargs.Vals[4] = uint64(uint32(C))
-					tr.kargs.Vals[5] = uint64(trans)
-					_ = tr.launch(tr.fnMuonNormToF16, uint32((p.numElems+255)/256), 1, 1, 256, 1, 1, 6)
+					if R > C {
+						r, c = C, R
+						tr.kargs.Vals[0] = uint64(tr.dMuonU)
+						tr.kargs.Vals[1] = uint64(tr.dMuonX1)
+						tr.kargs.Vals[2] = uint64(tr.dNormSq)
+						tr.kargs.Vals[3] = uint64(uint32(R))
+						tr.kargs.Vals[4] = uint64(uint32(C))
+						tr.kargs.Vals[5] = 0
+						_ = tr.launch(tr.fnMuonNormToF16, vecBlocks, 1, 1, 256, 1, 1, 6)
+						tr.transposeF16(tr.dMuonX1, tr.dMuonX0, R, C)
+					} else {
+						tr.kargs.Vals[0] = uint64(tr.dMuonU)
+						tr.kargs.Vals[1] = uint64(tr.dMuonX0)
+						tr.kargs.Vals[2] = uint64(tr.dNormSq)
+						tr.kargs.Vals[3] = uint64(uint32(R))
+						tr.kargs.Vals[4] = uint64(uint32(C))
+						tr.kargs.Vals[5] = 0
+						_ = tr.launch(tr.fnMuonNormToF16, vecBlocks, 1, 1, 256, 1, 1, 6)
+					}
 
-					// 3. 5-step Quintic Newton-Schulz orthogonalization reusing our FP16 TC GEMMs!
-					//    Use 128x128 tiles for small r <= 1024 to double SM occupancy on T4/L4!
-					//    a=3.4445, b=-4.7750, c=2.0315
+					// 3. Polar Express minimax degree-5 orthogonalization (PE-3/4 or NS-5) on FP16 TC!
 					curX, nextX := tr.dMuonX0, tr.dMuonX1
-					for ns := 0; ns < 5; ns++ {
+					for _, cf := range peCoeffs {
 						if r <= 1024 {
 							tr.gemmTile(tr.fnGemmTN128F16, 128, curX, curX, tr.dMuonA, r, r, c, 0.0, false)
 							tr.gemmTile(tr.fnGemmTN128F16, 128, tr.dMuonA, tr.dMuonA, tr.dMuonA2, r, r, r, 0.0, false)
-							tr.muonAxpbyF16(tr.dMuonA, tr.dMuonA2, tr.dMuonB, -4.7750, 2.0315, r*r)
+							tr.muonAxpbyF16(tr.dMuonA, tr.dMuonA2, tr.dMuonB, cf.b, cf.c, r*r)
 							tr.gemmTile(tr.fnGemmNN128F16, 128, tr.dMuonB, curX, tr.dMuonBX, r, c, r, 0.0, false)
 						} else {
 							tr.gemmFwdF16Ptr(curX, curX, tr.dMuonA, r, r, c, 0.0)
 							tr.gemmFwdF16Ptr(tr.dMuonA, tr.dMuonA, tr.dMuonA2, r, r, r, 0.0)
-							tr.muonAxpbyF16(tr.dMuonA, tr.dMuonA2, tr.dMuonB, -4.7750, 2.0315, r*r)
+							tr.muonAxpbyF16(tr.dMuonA, tr.dMuonA2, tr.dMuonB, cf.b, cf.c, r*r)
 							tr.gemmBwdDXF16Ptr(tr.dMuonB, curX, tr.dMuonBX, r, c, r, 0.0)
 						}
-						tr.muonAxpbyF16(curX, tr.dMuonBX, nextX, 3.4445, 1.0, r*c)
+						tr.muonAxpbyF16(curX, tr.dMuonBX, nextX, cf.a, 1.0, r*c)
 						curX, nextX = nextX, curX
 					}
 
-					// 4. Apply orthogonalized update with Moonlight RMS-matched scale 0.2*sqrt(max(R,C))
+					// 4. SMEM transpose back (if R > C) + 128-bit vectorized apply (FP32 or Masterless SR-FP16!)
+					if R > C {
+						tr.transposeF16(curX, nextX, r, c)
+						curX = nextX
+					}
 					rmsScale := float32(0.2 * math.Sqrt(float64(max(R, C))))
 					tr.kargs.Vals[0] = uint64(p.w)
 					tr.kargs.Vals[1] = uint64(p.w16)
 					tr.kargs.Vals[2] = uint64(curX)
 					tr.kargs.Vals[3] = uint64(uint32(R))
 					tr.kargs.Vals[4] = uint64(uint32(C))
-					tr.kargs.Vals[5] = uint64(trans)
+					tr.kargs.Vals[5] = 0
 					tr.kargs.Vals[6] = uint64(tr.dMuonScalars)
 					tr.kargs.Vals[7] = uint64(math.Float32bits(wd))
 					tr.kargs.Vals[8] = uint64(math.Float32bits(rmsScale))
-					_ = tr.launch(tr.fnMuonApplyF32, uint32((p.numElems+255)/256), 1, 1, 256, 1, 1, 9)
+					tr.kargs.Vals[9] = uint64(srSeed)
+					_ = tr.launch(tr.fnMuonApplyF32, vecBlocks, 1, 1, 256, 1, 1, 10)
+				} else if tr.Cfg.Optimizer == TrainOptMuon8Bit {
+					blocks := uint32((p.numElems + 511) / 512)
+					if blocks == 0 {
+						blocks = 1
+					}
+					tr.kargs.Vals[0] = uint64(p.w)
+					tr.kargs.Vals[1] = uint64(p.w16)
+					tr.kargs.Vals[2] = uint64(p.g)
+					tr.kargs.Vals[3] = uint64(p.m)
+					tr.kargs.Vals[4] = uint64(p.v)
+					tr.kargs.Vals[5] = uint64(p.mScale)
+					tr.kargs.Vals[6] = uint64(p.vScale)
+					tr.kargs.Vals[7] = uint64(uint32(p.numElems))
+					tr.kargs.Vals[8] = uint64(tr.dAdamScalars)
+					tr.kargs.Vals[9] = uint64(math.Float32bits(tr.Cfg.Beta1))
+					tr.kargs.Vals[10] = uint64(math.Float32bits(tr.Cfg.Beta2))
+					tr.kargs.Vals[11] = uint64(math.Float32bits(tr.Cfg.AdamEps))
+					tr.kargs.Vals[12] = uint64(math.Float32bits(wd))
+					tr.kargs.Vals[13] = uint64(srSeed)
+					_ = tr.launch(tr.fnAdamWCOAT8, blocks, 1, 1, 128, 1, 1, 14)
 				} else {
 					blocks := uint32(((p.numElems+3)/4 + 255) / 256)
 					tr.kargs.Vals[0] = uint64(p.w)
