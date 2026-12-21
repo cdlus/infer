@@ -3577,7 +3577,7 @@ func (e *Engine) launchMatVecW4A8B1DualGU(cl *cudaLayer, xI8, xScale driver.Devi
 	e.setPtr(6, e.dHB)
 	e.setU32(7, hidden)
 	e.setU32(8, uint32(e.Spec.Dim))
-	e.launch(e.k.matvecW4A8DualGU, (hidden+7)/8, 1, 1, 32, 8, 1, 9)
+	e.launch(e.k.matvecW4A8DualGU, (hidden+3)/4, 1, 1, 32, 4, 1, 9)
 }
 
 func (e *Engine) launchMatVecW4A8B1(w, bias cudaTensor, xI8, xScale, out driver.DevicePtr, mode uint32) {

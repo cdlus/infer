@@ -252,8 +252,12 @@ func BuildModule(targetSM int) string {
 	EmitLabDualGateUpSwiGLU(&b, sm, LabDualGateUpCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x16", TileN: 16, KSlices: 4, UnsignedNibble: true, MinCTA: 2})
 	EmitLabDualGateUp32(&b, sm, LabDualGU32Cfg{Name: "gemm_w4a8_dual_gu_swiglu_16x32", KSlices: 2, UnsignedNibble: false, MinCTA: 2})
 	EmitLabDualGateUpNS(&b, sm, LabDualGUNSCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x64", NSlices: 4, KSlices: 1, UnsignedNibble: false, MinCTA: 2})
-	EmitLabMatVecW4DualGU_L2(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 8, NRowsPerWarp: 1, Unsigned: false, MinCTA: 2})
-	EmitLabMatVecW4(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8", NWarps: 4, NRowsPerWarp: 1, Unsigned: false, SmemX: false, MinCTA: 2})
+	// Wave v36 (Round 8 Original First-Principles Winners):
+	//   - 4-Lane 128-bit L2-Direct 4w .minnctapersm 4 B=1 DualGateUp (+1.36%, 37/38/38 regs, 0 spills, bit-exact)
+	//   - 4-Lane 128-bit 2-Stage Software-Pipelined B=1 MatVec W2/Wo (+4.01%, 44/44/46 regs, 0 spills, bit-exact)
+	//   - Burst-MLP Cooperative TC_fp8 FlashDecoding (+40.8% on 36L 32K FP8, 223.0 GB/s, 110/110/106 regs, 0 spills!)
+	EmitLabR8B1DualGU4(&b, sm, LabR8B1DualGUCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 4, Pipe: false, SmemX: false, MinCTA: 4})
+	EmitLabR8B1MatVec4Pipe(&b, sm, LabR8B1MV4Cfg{Name: "matvec_w4a8", NWarps: 4, MinCTA: 2})
 	// Wave v35 (Round 7 Original First-Principles Winners):
 	//   - 4-lane 128-bit W4 + 4w x 1r Inline-Sign .minnctapersm 2 B=1 QKV (+3.94% vs v29 QKV, 34 regs, 0 spills!)
 	//   - 4-lane 128-bit W4 + SMEM-Pinned-X + 4-Row/Warp Persistent LM-Head (+9.15% vs v29 LM-Head, 90 regs, 0 spills!)

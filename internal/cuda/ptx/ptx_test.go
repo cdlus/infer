@@ -1,6 +1,10 @@
 package ptx
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,4 +54,43 @@ func TestBuildModuleStructural(t *testing.T) {
 	}
 
 	t.Logf("Synthesized %d PTX kernels (%d bytes)", len(AllKernelNames), len(src))
+}
+
+func TestBuildTrainModuleStructural(t *testing.T) {
+	src := BuildTrainModule(75)
+	for _, name := range AllTrainKernelNames {
+		sig := ".visible .entry " + name + "("
+		if cnt := strings.Count(src, sig); cnt != 1 {
+			t.Errorf("train kernel %q count = %d, want 1", name, cnt)
+		}
+	}
+	t.Logf("Synthesized %d training PTX kernels (%d bytes)", len(AllTrainKernelNames), len(src))
+}
+
+func TestAllPTXZeroSpills(t *testing.T) {
+	ptxas, err := exec.LookPath("ptxas")
+	if err != nil {
+		t.Skip("ptxas not in PATH")
+	}
+	check := func(label string, build func(int) string, nKernels int) {
+		for _, sm := range []int{75, 80, 89} {
+			tmp := filepath.Join(t.TempDir(), fmt.Sprintf("%s_sm%d.ptx", label, sm))
+			if err := os.WriteFile(tmp, []byte(build(sm)), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(ptxas, "-v", fmt.Sprintf("-arch=sm_%d", sm), "-o", tmp+".cubin", tmp)
+			raw, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s ptxas sm_%d failed: %v\n%s", label, sm, err, string(raw))
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				if strings.Contains(line, "spill stores") && !strings.Contains(line, "0 bytes spill stores, 0 bytes spill loads") {
+					t.Errorf("%s sm_%d SPILL: %s", label, sm, strings.TrimSpace(line))
+				}
+			}
+			t.Logf("%s sm_%d: 0 spills across %d kernels", label, sm, nKernels)
+		}
+	}
+	check("inference", BuildModule, len(AllKernelNames))
+	check("training", BuildTrainModule, len(AllTrainKernelNames))
 }

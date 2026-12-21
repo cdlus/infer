@@ -19,6 +19,8 @@ type Tokenizer struct {
 	DecodedBytes   [][]byte // Pre-decoded raw UTF-8 bytes for every token ID -> 0-alloc streaming decode!
 	TokenToID      map[string]int
 	MergeRanks     map[string]int
+	Merges         []string   // Original ordered BPE merge strings (for GGUF export)
+	TokenTypes     []int32    // Original GGUF tokenizer.ggml.token_type (for GGUF export)
 	Scores         []float32  // SentencePiece piece scores (used by Gemma / Llama-2 / Mistral when merges absent)
 	SpecialTokens  []specialTok // sorted longest-first for greedy special-token matching
 	BOS            int
@@ -75,6 +77,9 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 	tok.initGPT2ByteTable()
 
 	tokenTypes, _ := gf.GetInt32Array("tokenizer.ggml.token_type")
+	if len(tokenTypes) == len(vocab) {
+		tok.TokenTypes = append([]int32(nil), tokenTypes...)
+	}
 	for id, s := range vocab {
 		tok.TokenToID[s] = id
 		isControl := len(tokenTypes) == len(vocab) && (tokenTypes[id] == 3 || tokenTypes[id] == 4)
@@ -99,6 +104,7 @@ func FromGGUF(gf *gguf.File) (*Tokenizer, error) {
 	})
 
 	if merges, ok := gf.GetStringArray("tokenizer.ggml.merges"); ok {
+		tok.Merges = append([]string(nil), merges...)
 		tok.MergeRanks = make(map[string]int, len(merges))
 		for rank, m := range merges {
 			tok.MergeRanks[m] = rank

@@ -42,6 +42,7 @@ Subcommands (or pass flat flags directly for backward compatibility):
   infer serve [flags]   Start OpenAI-compatible HTTP SSE server (supports -models-dir hot-swap!)
   infer run   [flags]   Generate text from -prompt (default)
   infer bench [flags]   Run throughput benchmarks (-bench, -prefill-bench, -hybrid-bench, -spec-bench)
+  infer train [flags]   Train a Transformer model from scratch on CUDA GPU and export to GGUF v3
   infer probe [flags]   Run hardware x model co-design probe and exit
   infer patch [flags]   Calibrate or inspect a .patch.json model patch
 
@@ -63,7 +64,7 @@ func normalizeSubcommandArgs(args []string) (subcmd string, flagArgs []string) {
 		return "", args
 	}
 	switch strings.ToLower(args[0]) {
-	case "serve", "run", "bench", "probe", "patch", "help":
+	case "serve", "run", "bench", "train", "probe", "patch", "help":
 		return strings.ToLower(args[0]), args[1:]
 	default:
 		return "", args
@@ -72,6 +73,10 @@ func normalizeSubcommandArgs(args []string) (subcmd string, flagArgs []string) {
 
 func main() {
 	subcmd, flagArgs := normalizeSubcommandArgs(os.Args[1:])
+	if subcmd == "train" {
+		runTrainCommand(flagArgs)
+		return
+	}
 
 	modelPath := flag.String("model", "models/SmolLM2-135M-Instruct-Q8_0.gguf", "Path to GGUF model file")
 	modelsDir := flag.String("models-dir", "", "Directory of *.gguf models for multi-model hot-swap in serve mode (Open WebUI model dropdown)")

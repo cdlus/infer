@@ -21,7 +21,7 @@ import (
 //   - Aliases s_KV (8,704 B) with s_red (8,448 B) for the final 4-warp merge -> 8.5 KB total SMEM, 0 spills!
 func emitTensorCoreDecodeGQAKernels(b *strings.Builder, targetSM int) {
 	emitTensorCoreDecodeGQA(b, targetSM, "f16")
-	emitTensorCoreDecodeGQA(b, targetSM, "fp8")
+	EmitLabR8TCFP8Burst(b, targetSM, LabR8TCFP8Cfg{Name: "attn_decode_fp8_gqa_tc_splitk", MinCTA: 0})
 	emitTensorCoreDecodeGQA(b, targetSM, "turbo4")
 }
 
