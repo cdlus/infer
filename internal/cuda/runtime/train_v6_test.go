@@ -1,0 +1,463 @@
+package runtime
+
+import (
+	"math"
+	"math/rand"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/cdlus/infer/internal/cuda/driver"
+	"github.com/cdlus/infer/internal/gguf"
+)
+
+func TestCUDATrainV6ResearchSuite(t *testing.T) {
+	if !driver.Available() {
+		t.Skip("CUDA driver not available")
+	}
+
+	// =========================================================================
+	// 1. Paper 5: Apple Cut Cross-Entropy (CCE) Exactness Parity (0-byte logits)
+	// =========================================================================
+	t.Run("CCE_Parity", func(t *testing.T) {
+		cfg := DefaultTrainConfig()
+		cfg.VocabSize = 512
+		cfg.Dim = 256
+		cfg.HiddenDim = 512
+		cfg.NLayers = 2
+		cfg.NHeads = 4
+		cfg.NKVHeads = 2
+		cfg.HeadDim = 64
+		cfg.BatchSize = 2
+		cfg.MaxSeqLen = 64
+		cfg.Seed = 777
+		cfg.UseTensorCores = true
+
+		trCCE, err := NewTrainer(cfg)
+		if err != nil {
+			t.Fatalf("NewTrainer(CCE): %v", err)
+		}
+		defer trCCE.Close()
+		if !trCCE.useFP16Full {
+			t.Fatalf("expected useFP16Full=true for CCE test")
+		}
+
+		cfgRef := cfg
+		cfgRef.UseTensorCores = false
+		trRef, err := NewTrainer(cfgRef)
+		if err != nil {
+			t.Fatalf("NewTrainer(ref): %v", err)
+		}
+		defer trRef.Close()
+
+		M := cfg.BatchSize * cfg.MaxSeqLen
+		rng := rand.New(rand.NewSource(123))
+		toks := make([]uint32, M)
+		tgts := make([]int32, M)
+		for i := 0; i < M; i++ {
+			toks[i] = uint32(rng.Intn(cfg.VocabSize))
+			tgts[i] = int32(rng.Intn(cfg.VocabSize))
+		}
+		tgts[3] = -100 // test ignored target handling
+
+		lossCCE, err := trCCE.ForwardLoss(toks, tgts, cfg.BatchSize, cfg.MaxSeqLen)
+		if err != nil {
+			t.Fatalf("ForwardLoss(CCE): %v", err)
+		}
+		lossRef, err := trRef.ForwardLoss(toks, tgts, cfg.BatchSize, cfg.MaxSeqLen)
+		if err != nil {
+			t.Fatalf("ForwardLoss(ref): %v", err)
+		}
+		diff := math.Abs(float64(lossCCE - lossRef))
+		t.Logf("[Apple CCE] lossCCE=%.5f vs lossRef=%.5f | absDiff=%.5f (0 bytes [M,V] logit HBM!)", lossCCE, lossRef, diff)
+		if math.IsNaN(float64(lossCCE)) || diff > 0.02 {
+			t.Fatalf("CCE parity mismatch: cce=%.5f ref=%.5f diff=%.5f", lossCCE, lossRef, diff)
+		}
+	})
+
+	// =========================================================================
+	// 2. Paper 4: Jetfire/SwitchBack INT8 TC 130-TOPS GEMM Parity & Microbench
+	// =========================================================================
+	t.Run("Jetfire_INT8_GEMM_Bench", func(t *testing.T) {
+		cfg := DefaultTrainConfig()
+		cfg.VocabSize = 512
+		cfg.Dim = 768
+		cfg.HiddenDim = 2048
+		cfg.NLayers = 1
+		cfg.NHeads = 12
+		cfg.NKVHeads = 4
+		cfg.HeadDim = 64
+		cfg.BatchSize = 8
+		cfg.MaxSeqLen = 512
+		cfg.UseTensorCores = true
+		cfg.UseINT8TC = true
+
+		tr, err := NewTrainer(cfg)
+		if err != nil {
+			t.Fatalf("NewTrainer(INT8): %v", err)
+		}
+		defer tr.Close()
+		if !tr.useINT8TC {
+			t.Fatalf("expected useINT8TC=true")
+		}
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+		if err := driver.SetCurrentContext(tr.ctx); err != nil {
+			t.Fatalf("SetCurrentContext: %v", err)
+		}
+
+		// Compare INT8 GEMM vs FP16 256x128 GEMM on M=4096, N=2048, K=768
+		M, N, K := 4096, 2048, 768
+		rng := rand.New(rand.NewSource(99))
+		hX := make([]float32, M*K)
+		for i := range hX {
+			hX[i] = float32(rng.NormFloat64() * 0.5)
+		}
+		dX32, err := tr.allocF32(M * K)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dX16, err := tr.allocF16(M * K)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dOutI8, err := tr.allocF16(M * N)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dOutF16, err := tr.allocF16(M * N)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = driver.MemcpyHtoD(dX32, unsafe.Pointer(&hX[0]), uint64(M*K)*4)
+		tr.castF32ToF16(dX32, dX16, M*K)
+		lp := &tr.layers[0]
+		tr.castF32ToF16(lp.w1.w, tr.dTmpW16, N*K)
+
+		// Run both once for parity
+		tr.quantF16ToI8Row(dX16, tr.dTmpXI8, tr.dTmpXSc, M, K)
+		tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, dOutI8, M, N, K, 0.0)
+		tr.gemmFwdF16Ptr(dX16, tr.dTmpW16, dOutF16, M, N, K, 0.0)
+		_ = driver.StreamSynchronize(tr.stream)
+
+		gotI8 := make([]uint16, M*N)
+		gotF16 := make([]uint16, M*N)
+		_ = driver.MemcpyDtoH(unsafe.Pointer(&gotI8[0]), dOutI8, uint64(M*N)*2)
+		_ = driver.MemcpyDtoH(unsafe.Pointer(&gotF16[0]), dOutF16, uint64(M*N)*2)
+
+		var dot, n1, n2 float64
+		for i := 0; i < M*N; i += 7 {
+			a := float64(fp16BitsToF32(gotI8[i]))
+			b := float64(fp16BitsToF32(gotF16[i]))
+			dot += a * b
+			n1 += a * a
+			n2 += b * b
+		}
+		cos := dot / (math.Sqrt(n1*n2) + 1e-12)
+
+		// Also verify mode=4 (beta=1.0 residual accumulate) parity!
+		tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, dOutI8, M, N, K, 1.0)
+		_ = driver.StreamSynchronize(tr.stream)
+		gotI8Add := make([]uint16, M*N)
+		_ = driver.MemcpyDtoH(unsafe.Pointer(&gotI8Add[0]), dOutI8, uint64(M*N)*2)
+		var maxAddErr float64
+		worstI := -1
+		var worstA, worstC float64
+		for i := 0; i < 4096; i++ {
+			a := float64(fp16BitsToF32(gotI8[i]))
+			c := float64(fp16BitsToF32(gotI8Add[i]))
+			if e := math.Abs(a*2.0 - c); e > maxAddErr {
+				maxAddErr = e
+				worstI = i
+				worstA = a
+				worstC = c
+			}
+		}
+		if maxAddErr > 0.05 {
+			t.Logf("  [debug mode4] worstI=%d a=%.5f got=%.5f want=%.5f", worstI, worstA, worstC, worstA*2.0)
+		}
+
+		// Time 30 iters of FP16 256x128 vs INT8 128x128 (pure GEMM and quant+GEMM)
+		iters := 30
+		for i := 0; i < 5; i++ {
+			tr.gemmFwdF16Ptr(dX16, tr.dTmpW16, dOutF16, M, N, K, 0.0)
+		}
+		_ = driver.StreamSynchronize(tr.stream)
+		t0 := time.Now()
+		for i := 0; i < iters; i++ {
+			tr.gemmFwdF16Ptr(dX16, tr.dTmpW16, dOutF16, M, N, K, 0.0)
+		}
+		_ = driver.StreamSynchronize(tr.stream)
+		fp16Ms := float64(time.Since(t0).Microseconds()) / 1000.0 / float64(iters)
+
+		for i := 0; i < 5; i++ {
+			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, dOutI8, M, N, K, 0.0)
+		}
+		_ = driver.StreamSynchronize(tr.stream)
+		t1 := time.Now()
+		for i := 0; i < iters; i++ {
+			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, dOutI8, M, N, K, 0.0)
+		}
+		_ = driver.StreamSynchronize(tr.stream)
+		i8PureMs := float64(time.Since(t1).Microseconds()) / 1000.0 / float64(iters)
+
+		t2 := time.Now()
+		for i := 0; i < iters; i++ {
+			tr.quantF16ToI8Row(dX16, tr.dTmpXI8, tr.dTmpXSc, M, K)
+			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, dOutI8, M, N, K, 0.0)
+		}
+		_ = driver.StreamSynchronize(tr.stream)
+		i8QuantMs := float64(time.Since(t2).Microseconds()) / 1000.0 / float64(iters)
+
+		flops := 2.0 * float64(M) * float64(N) * float64(K)
+		t.Logf("[Jetfire INT8 GEMM %dx%dx%d] cos=%.6f mode4MaxErr=%.5f | FP16 256x128: %.3f ms (%.1f TF) | INT8 pure: %.3f ms (%.1f TOPS, %.2fx) | INT8+quant: %.3f ms (%.1f TOPS, %.2fx)",
+			M, N, K, cos, maxAddErr,
+			fp16Ms, flops/(fp16Ms*1e9),
+			i8PureMs, flops/(i8PureMs*1e9), fp16Ms/i8PureMs,
+			i8QuantMs, flops/(i8QuantMs*1e9), fp16Ms/i8QuantMs)
+		if cos < 0.995 {
+			t.Fatalf("INT8 GEMM cosine similarity too low: %.6f", cos)
+		}
+		if maxAddErr > 0.05 {
+			t.Fatalf("INT8 GEMM mode=4 residual add error too high: %.5f", maxAddErr)
+		}
+	})
+
+	// =========================================================================
+	// 3. Papers 1-4 Real From-Scratch Convergence Comparison (140 Steps!)
+	// =========================================================================
+	t.Run("Convergence_Comparison", func(t *testing.T) {
+		const (
+			B     = 4
+			T     = 128
+			V     = 512
+			steps = 140
+		)
+		// Structured repeatable corpus with rich local + long-range patterns
+		corpus := make([]int, 2048)
+		for i := range corpus {
+			corpus[i] = (i*7 + (i/13)*19 + (i%5)*31 + (i/32)*3) % V
+		}
+
+		type variant struct {
+			name           string
+			optimizer      string
+			useINT8TC      bool
+			masterlessFP16 bool
+			lr             float32
+		}
+		variants := []variant{
+			{"v5 AdamW (FP32)", TrainOptAdamW, false, false, 3e-3},
+			{"v6 COAT 8-bit AdamW", TrainOptAdamW8Bit, false, false, 3e-3},
+			{"v6 COAT 8-bit + SR-FP16", TrainOptAdamW8Bit, false, true, 3e-3},
+			{"v6 Adam-mini", TrainOptAdamMini, false, false, 1.5e-3},
+			{"v6 Muon (Newton-Schulz)", TrainOptMuon, false, false, 3e-3},
+			{"v6 Jetfire INT8 TC", TrainOptAdamW, true, false, 3e-3},
+		}
+
+		t.Logf("\n%-26s | %7s | %7s | %7s | %7s | %7s | %8s | %8s | %7s",
+			"Variant", "Step1", "Step40", "Step80", "Step110", "Step140", "Step<1.0", "VRAM_MiB", "ms/step")
+		t.Logf("---------------------------+---------+---------+---------+---------+---------+----------+----------+--------")
+
+		for _, v := range variants {
+			cfg := DefaultTrainConfig()
+			cfg.VocabSize = V
+			cfg.Dim = 256
+			cfg.HiddenDim = 768
+			cfg.NLayers = 4
+			cfg.NHeads = 4
+			cfg.NKVHeads = 2
+			cfg.HeadDim = 64
+			cfg.BatchSize = B
+			cfg.MaxSeqLen = T
+			cfg.MaxSteps = steps
+			cfg.WarmupSteps = 10
+			cfg.LR = v.lr
+			cfg.MinLR = v.lr * 0.1
+			cfg.Optimizer = v.optimizer
+			cfg.UseTensorCores = true
+			cfg.UseINT8TC = v.useINT8TC
+			cfg.MasterlessFP16 = v.masterlessFP16
+			cfg.Seed = 42
+
+			tr, err := NewTrainer(cfg)
+			if err != nil {
+				t.Fatalf("%s: NewTrainer: %v", v.name, err)
+			}
+			var l1, l40, l80, l110, l140 float32
+			stepUnder1 := -1
+			var stepTimeSum time.Duration
+			var stepTimeCnt int
+			tPrev := time.Now()
+			err = tr.TrainOnTokenStream(corpus, func(s TrainStepStats) {
+				dt := time.Since(tPrev)
+				tPrev = time.Now()
+				if s.Step > 10 {
+					stepTimeSum += dt
+					stepTimeCnt++
+				}
+				if stepUnder1 < 0 && s.Loss < 1.0 {
+					stepUnder1 = s.Step
+				}
+				switch s.Step {
+				case 1:
+					l1 = s.Loss
+				case 40:
+					l40 = s.Loss
+				case 80:
+					l80 = s.Loss
+				case 110:
+					l110 = s.Loss
+				case steps:
+					l140 = s.Loss
+				}
+			})
+			if err != nil {
+				tr.Close()
+				t.Fatalf("%s: train failed: %v", v.name, err)
+			}
+
+			// Verify SaveGGUF works even for Masterless SR-FP16!
+			if v.masterlessFP16 {
+				tmpGGUF := filepath.Join(t.TempDir(), "masterless.gguf")
+				if err := tr.SaveGGUF(tmpGGUF, nil, true); err != nil {
+					tr.Close()
+					t.Fatalf("Masterless SaveGGUF failed: %v", err)
+				}
+				gf, err := gguf.Open(tmpGGUF)
+				if err != nil {
+					tr.Close()
+					t.Fatalf("Masterless gguf.Open failed: %v", err)
+				}
+				gf.Close()
+				_ = os.Remove(tmpGGUF)
+			}
+
+			vramMiB := float64(tr.TotalVRAM) / (1 << 20)
+			avgMs := float64(stepTimeSum.Microseconds()) / 1000.0 / float64(max(stepTimeCnt, 1))
+			tr.Close()
+
+			t.Logf("%-26s | %7.4f | %7.4f | %7.4f | %7.4f | %7.4f | %8d | %8.1f | %7.2f",
+				v.name, l1, l40, l80, l110, l140, stepUnder1, vramMiB, avgMs)
+			if math.IsNaN(float64(l140)) || math.IsInf(float64(l140), 0) {
+				t.Errorf("%s produced NaN/Inf loss", v.name)
+			}
+			if l140 > 0.60 {
+				t.Errorf("%s failed to converge cleanly: step1=%.4f step140=%.4f", v.name, l1, l140)
+			}
+		}
+	})
+
+	// =========================================================================
+	// 4. Full 3-Workload Production Speed & VRAM Benchmark (T4 / L4 / A100)
+	// =========================================================================
+	t.Run("Production_3Workload_Bench", func(t *testing.T) {
+		type workload struct {
+			name            string
+			dim, hidden     int
+			layers, heads   int
+			kvHeads, vocab  int
+			B, T            int
+		}
+		workloads := []workload{
+			{"42M Standard (B=8,T=512)", 768, 2048, 6, 12, 4, 8192, 8, 512},
+			{"42M Long-Seq (B=4,T=1024)", 768, 2048, 6, 12, 4, 8192, 4, 1024},
+			{"81.81M Wider (B=4,T=512)", 768, 2048, 12, 12, 4, 8192, 4, 512},
+		}
+		type mode struct {
+			name           string
+			optimizer      string
+			useINT8TC      bool
+			masterlessFP16 bool
+		}
+		modes := []mode{
+			{"v5 AdamW (FP32)", TrainOptAdamW, false, false},
+			{"v6 COAT 8-bit", TrainOptAdamW8Bit, false, false},
+			{"v6 COAT 8b + SR16", TrainOptAdamW8Bit, false, true},
+			{"v6 Adam-mini", TrainOptAdamMini, false, false},
+			{"v6 Muon (NS-5)", TrainOptMuon, false, false},
+			{"v6 INT8 + AdamW", TrainOptAdamW, true, false},
+			{"v6 INT8 + COAT 8b", TrainOptAdamW8Bit, true, false},
+		}
+
+		for _, wl := range workloads {
+			t.Logf("\n=== %s ===", wl.name)
+			t.Logf("%-20s | %9s | %10s | %10s | %10s", "Mode", "ms/step", "tok/s", "Alloc_MiB", "Loss")
+			t.Logf("---------------------+-----------+------------+------------+-----------")
+
+			M := wl.B * wl.T
+			toks := make([]uint32, M)
+			tgts := make([]int32, M)
+			for i := 0; i < M; i++ {
+				toks[i] = uint32((i*31 + 7) % wl.vocab)
+				tgts[i] = int32((i*31 + 38) % wl.vocab)
+			}
+
+			for _, md := range modes {
+				cfg := DefaultTrainConfig()
+				cfg.VocabSize = wl.vocab
+				cfg.Dim = wl.dim
+				cfg.HiddenDim = wl.hidden
+				cfg.NLayers = wl.layers
+				cfg.NHeads = wl.heads
+				cfg.NKVHeads = wl.kvHeads
+				cfg.HeadDim = 64
+				cfg.BatchSize = wl.B
+				cfg.MaxSeqLen = wl.T
+				cfg.MaxSteps = 100
+				cfg.Optimizer = md.optimizer
+				cfg.UseTensorCores = true
+				cfg.UseINT8TC = md.useINT8TC
+				cfg.MasterlessFP16 = md.masterlessFP16
+
+				tr, err := NewTrainer(cfg)
+				if err != nil {
+					t.Fatalf("%s / %s: NewTrainer: %v", wl.name, md.name, err)
+				}
+
+				// Warmup 3 steps (graph capture + JIT + clocks)
+				var lastLoss float32
+				for w := 0; w < 3; w++ {
+					tr.ZeroGrad()
+					lastLoss, err = tr.ForwardBackward(toks, tgts, wl.B, wl.T, 1.0)
+					if err != nil {
+						tr.Close()
+						t.Fatalf("%s / %s warmup FB: %v", wl.name, md.name, err)
+					}
+					if _, _, err := tr.Step(); err != nil {
+						tr.Close()
+						t.Fatalf("%s / %s warmup Step: %v", wl.name, md.name, err)
+					}
+				}
+
+				const benchSteps = 10
+				tStart := time.Now()
+				for s := 0; s < benchSteps; s++ {
+					tr.ZeroGrad()
+					lastLoss, err = tr.ForwardBackward(toks, tgts, wl.B, wl.T, 1.0)
+					if err != nil {
+						tr.Close()
+						t.Fatalf("%s / %s FB: %v", wl.name, md.name, err)
+					}
+					if _, _, err := tr.Step(); err != nil {
+						tr.Close()
+						t.Fatalf("%s / %s Step: %v", wl.name, md.name, err)
+					}
+				}
+				dt := time.Since(tStart)
+				ms := float64(dt.Microseconds()) / 1000.0 / float64(benchSteps)
+				tps := float64(M) / (ms / 1000.0)
+				vramMiB := float64(tr.TotalVRAM) / (1 << 20)
+				tr.Close()
+
+				t.Logf("%-20s | %9.2f | %10.0f | %10.1f | %10.4f", md.name, ms, tps, vramMiB, lastLoss)
+				if math.IsNaN(float64(lastLoss)) || math.IsInf(float64(lastLoss), 0) {
+					t.Fatalf("%s / %s produced NaN/Inf loss", wl.name, md.name)
+				}
+			}
+		}
+	})
+}

@@ -35,7 +35,11 @@ func runTrainCommand(args []string) {
 	wd := fs.Float64("wd", 0.1, "AdamW decoupled weight decay (2D weights only)")
 	gradClip := fs.Float64("grad-clip", 1.0, "Global L2 gradient norm clipping threshold")
 	tieEmb := fs.Bool("tie-emb", true, "Tie token_embd.weight and output.weight")
+	optimizer := fs.String("optimizer", cudaruntime.TrainOptAdamW, "Optimizer: adamw (default), adamw8bit (COAT -75% opt VRAM), adam-mini (-50% opt VRAM), muon (Newton-Schulz)")
+	muonLR := fs.Float64("muon-lr", 0, "Optional peak LR override for Muon 2D matrices (0 = same as -lr via Moonlight RMS scaling)")
 	useTC := fs.Bool("tc", true, "Use FP16 Tensor Core GEMMs with FP32 master weights & accumulation")
+	useINT8TC := fs.Bool("int8-tc", false, "Use Jetfire/SwitchBack 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX")
+	masterlessFP16 := fs.Bool("masterless-fp16", false, "With -optimizer=adamw8bit: drop FP32 master weights on 2D layers via Philox SR-FP16")
 	exportF16 := fs.Bool("export-f16", true, "Export 2D weights as FP16 in GGUF (1D norms always F32; false = F32 weights)")
 	logEvery := fs.Int("log-every", 10, "Log training loss/speed every N steps")
 	saveEvery := fs.Int("save-every", 0, "Optional periodic GGUF checkpoint save interval (0 = save only at end)")
@@ -105,7 +109,11 @@ func runTrainCommand(args []string) {
 	cfg.WeightDecay = float32(*wd)
 	cfg.GradClip = float32(*gradClip)
 	cfg.TieEmbeddings = *tieEmb
+	cfg.Optimizer = *optimizer
+	cfg.MuonLR = float32(*muonLR)
 	cfg.UseTensorCores = *useTC
+	cfg.UseINT8TC = *useINT8TC
+	cfg.MasterlessFP16 = *masterlessFP16
 	cfg.Seed = *seed
 	cfg.DeviceIndex = *deviceIdx
 
@@ -116,10 +124,11 @@ func runTrainCommand(args []string) {
 	}
 	defer tr.Close()
 
-	fmt.Printf("[train] GPU: %s (sm_%d) | Model: %s arch=%s params=%.2fM | VRAM=%.1f MiB | TC=%v | B=%d T=%d accum=%d\n",
+	fmt.Printf("[train] GPU: %s (sm_%d) | Model: %s arch=%s params=%.2fM | VRAM=%.1f MiB | opt=%s TC=%v INT8=%v SR16=%v | B=%d T=%d accum=%d\n",
 		tr.Info.Name, tr.Info.SMVersion(), cfg.Name, cfg.Arch,
 		float64(tr.TotalParams)/1e6, float64(tr.TotalVRAM)/(1<<20),
-		cfg.UseTensorCores, cfg.BatchSize, cfg.MaxSeqLen, cfg.GradAccumSteps)
+		cfg.Optimizer, cfg.UseTensorCores, cfg.UseINT8TC, cfg.MasterlessFP16,
+		cfg.BatchSize, cfg.MaxSeqLen, cfg.GradAccumSteps)
 
 	err = tr.TrainOnTokenStream(tokenIDs, func(s cudaruntime.TrainStepStats) {
 		if *logEvery > 0 && (s.Step == 1 || s.Step%*logEvery == 0 || s.Step == cfg.MaxSteps) {

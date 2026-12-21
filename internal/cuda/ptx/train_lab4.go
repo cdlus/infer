@@ -2672,7 +2672,7 @@ func EmitTrainLab4InitWeightsF32(b *strings.Builder, name string) {
     .reg .f32 %%std, %%fill, %%u, %%r, %%th, %%cs, %%sn, %%z0, %%z1, %%z2, %%z3;
     .reg .b16 %%h0, %%h1, %%h2, %%h3;
     .reg .b32 %%pk0, %%pk1;
-    .reg .pred %%p0, %%pW16ok, %%pFill;
+    .reg .pred %%p0, %%pW32, %%pW16ok, %%pFill;
 
     ld.param.u64 %%pW, [p_w]; ld.param.u64 %%pW16, [p_w16];
     ld.param.u32 %%N, [p_N]; ld.param.u32 %%seed, [p_seed];
@@ -2682,6 +2682,7 @@ func EmitTrainLab4InitWeightsF32(b *strings.Builder, name string) {
     mad.lo.u32 %%i, %%u0, %%u1, %%tidx;
     shl.b32 %%i4, %%i, 2;
     setp.ge.u32 %%p0, %%i4, %%N; @%%p0 bra T5IW_END;
+    setp.ne.u64 %%pW32, %%pW, 0;
     setp.ne.u64 %%pW16ok, %%pW16, 0;
     setp.le.f32 %%pFill, %%std, 0f00000000;
     @!%%pFill bra T5IW_RAND;
@@ -2723,8 +2724,8 @@ T5IW_RAND:
 
 T5IW_STORE:
     add.u32 %u0, %i4, 4; setp.gt.u32 %p0, %u0, %N; @%p0 bra T5IW_TAIL;
-    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pW, %off;
-    st.global.v4.f32 [%addr], {%z0, %z1, %z2, %z3};
+    @%pW32 mul.wide.u32 %off, %i4, 4; @%pW32 add.u64 %addr, %pW, %off;
+    @%pW32 st.global.v4.f32 [%addr], {%z0, %z1, %z2, %z3};
     @!%pW16ok bra T5IW_END;
     cvt.rn.f16.f32 %h0, %z0; cvt.rn.f16.f32 %h1, %z1; mov.b32 %pk0, {%h0, %h1};
     cvt.rn.f16.f32 %h2, %z2; cvt.rn.f16.f32 %h3, %z3; mov.b32 %pk1, {%h2, %h3};
@@ -2733,13 +2734,13 @@ T5IW_STORE:
     bra T5IW_END;
 
 T5IW_TAIL:
-    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pW, %off; st.global.f32 [%addr], %z0;
+    @%pW32 mul.wide.u32 %off, %i4, 4; @%pW32 add.u64 %addr, %pW, %off; @%pW32 st.global.f32 [%addr], %z0;
     @%pW16ok cvt.rn.f16.f32 %h0, %z0; @%pW16ok mul.wide.u32 %off16, %i4, 2; @%pW16ok add.u64 %addr, %pW16, %off16; @%pW16ok st.global.b16 [%addr], %h0;
     add.u32 %i4, %i4, 1; setp.ge.u32 %p0, %i4, %N; @%p0 bra T5IW_END;
-    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pW, %off; st.global.f32 [%addr], %z1;
+    @%pW32 mul.wide.u32 %off, %i4, 4; @%pW32 add.u64 %addr, %pW, %off; @%pW32 st.global.f32 [%addr], %z1;
     @%pW16ok cvt.rn.f16.f32 %h0, %z1; @%pW16ok mul.wide.u32 %off16, %i4, 2; @%pW16ok add.u64 %addr, %pW16, %off16; @%pW16ok st.global.b16 [%addr], %h0;
     add.u32 %i4, %i4, 1; setp.ge.u32 %p0, %i4, %N; @%p0 bra T5IW_END;
-    mul.wide.u32 %off, %i4, 4; add.u64 %addr, %pW, %off; st.global.f32 [%addr], %z2;
+    @%pW32 mul.wide.u32 %off, %i4, 4; @%pW32 add.u64 %addr, %pW, %off; @%pW32 st.global.f32 [%addr], %z2;
     @%pW16ok cvt.rn.f16.f32 %h0, %z2; @%pW16ok mul.wide.u32 %off16, %i4, 2; @%pW16ok add.u64 %addr, %pW16, %off16; @%pW16ok st.global.b16 [%addr], %h0;
 T5IW_END:
     ret;

@@ -59,6 +59,18 @@ var AllTrainKernelNames = []string{
 	"train_adamw_v4_fp16",
 	"train_adamw_v4_fp16_ptr",
 	"train_init_weights_f32",
+	// Training Engine v6 Research-Paper Kernels (COAT, Adam-mini, Muon, Jetfire INT8, Apple CCE):
+	"train_adamw_coat8_ptr",
+	"train_adam_mini_ptr",
+	"train_muon_nesterov_norm",
+	"train_muon_norm_to_f16",
+	"train_muon_axpby_f16",
+	"train_muon_apply_f32",
+	"train_gemm_i8tc_tn_128x128_f16",
+	"train_quant_f16_to_i8_row",
+	"train_quant_f32_to_i8_row",
+	"train_quant_f32_to_i8_trans",
+	"train_cce_fwd_f16",
 }
 
 // BuildTrainModule synthesizes the standalone pure-PTX CUDA training module for from-scratch
@@ -128,6 +140,12 @@ func BuildTrainModule(targetSM int) string {
 	EmitTrainLabAdamWV4FP16(&b, "train_adamw_v4_fp16")
 	EmitTrainLab4AdamWV4FP16Ptr(&b, "train_adamw_v4_fp16_ptr")
 	EmitTrainLab4InitWeightsF32(&b, "train_init_weights_f32")
+	// Training Engine v6 Research-Paper Kernels:
+	EmitTrainV6AdamWCOAT8Ptr(&b, "train_adamw_coat8_ptr")
+	EmitTrainV6AdamMiniPtr(&b, "train_adam_mini_ptr")
+	EmitTrainV6MuonKernels(&b)
+	EmitTrainV6JetfireINT8Kernels(&b)
+	EmitTrainV6CCEFwdF16(&b, "train_cce_fwd_f16")
 	return b.String()
 }
 
