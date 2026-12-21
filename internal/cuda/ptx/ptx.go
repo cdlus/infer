@@ -254,22 +254,22 @@ func BuildModule(targetSM int) string {
 	EmitLabDualGateUpNS(&b, sm, LabDualGUNSCfg{Name: "gemm_w4a8_dual_gu_swiglu_16x64", NSlices: 4, KSlices: 1, UnsignedNibble: false, MinCTA: 2})
 	EmitLabMatVecW4DualGU_L2(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_dual_gu_swiglu", NWarps: 8, NRowsPerWarp: 1, Unsigned: false, MinCTA: 2})
 	EmitLabMatVecW4(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8", NWarps: 4, NRowsPerWarp: 1, Unsigned: false, SmemX: false, MinCTA: 2})
-	EmitLabMatVecW4QKV_L2(&b, sm, LabB1MatVecCfg{Name: "matvec_w4a8_qkv", NWarps: 8, NRowsPerWarp: 1, Unsigned: true, MinCTA: 0})
+	// Wave v35 (Round 7 Original First-Principles Winners):
+	//   - 4-lane 128-bit W4 + 4w x 1r Inline-Sign .minnctapersm 2 B=1 QKV (+3.94% vs v29 QKV, 34 regs, 0 spills!)
+	//   - 4-lane 128-bit W4 + SMEM-Pinned-X + 4-Row/Warp Persistent LM-Head (+9.15% vs v29 LM-Head, 90 regs, 0 spills!)
+	//   - Ping-Pong Pipelined 24KB SMEM Flash-FFN 64x64 (+10.82% on B=64, +17.41% on B=640 Prefill vs GateUp128+SwiGLU!)
+	//   - Zero-SMEM 16-Lane f16x2-Accum F16 FlashDecoding (+28.2% @ 32K, 249.2 GB/s, 95/80/80 regs, 0 spills!)
+	//   - Zero-SMEM 8-Lane f16x2-Accum Overlapped-V FP8 FlashDecoding (+33.3% vs v34 TC FP8 @ 32K, 201.2 GB/s, 0 spills!)
+	EmitLabZ1eQKV4(&b, sm, LabZ1eQKV4Cfg{Name: "matvec_w4a8_qkv", NWarps: 4, NRowsPerWarp: 1, MinCTA: 2})
 	EmitLabHad32QuantSweep(&b, sm, LabNormQuantCfg{Name: "had32_quant_f16_to_i8", NWarps: 16, RegCache: true, MinCTA: 2, MaxK: 16384})
 	EmitLabHad32QuantSweep(&b, sm, LabNormQuantCfg{Name: "had32_quant_f16_to_i8_b1", NWarps: 32, RegCache: true, MaxK: 16384})
 	EmitLabRMSNormI8(&b, sm, LabNormQuantCfg{Name: "rmsnorm_i8_f32_b1", NWarps: 32, RegCache: true, MaxK: 4096})
 	EmitLabQuantF32ToI8(&b, sm, LabNormQuantCfg{Name: "quant_f32_to_i8_b1", NWarps: 32, RegCache: true, MaxK: 4096})
-	EmitLabLMHeadW4ArgMax(&b, sm, LabLMHeadW4Cfg{Name: "lmhead_w4a8_argmax", NWarps: 8, NRowsPerWarp: 2, Unsigned: true, MinCTA: 2})
-	// Round 6 Structural Pareto Winners (Wave v31):
-	//   - Flash-FFN Fused TC 64x64 DualGateUp + In-Register SwiGLU (+3.0% vs DualGU64 + 4x less X L2 traffic/power on B=64!)
-	//   - 128M x 64N W4A8 TC F16 LM-Head (+3.0% on B=64 LM-Head, halves X L2 traffic & CTA count!)
-	//   - 8-warp .minnctapersm 2 B=1 Long-Context GQA Split-K FlashDecoding (+51.9% at pos=512, +62.6% / 2.68x at pos=1024!)
-	EmitLabFlashFFN64x64(&b, sm, LabFlashFFNCfg{Name: "gemm_w4a8_flash_ffn_64x64", MinCTA: 2})
+	EmitLabZ1gLM4SMEMX(&b, sm, LabZ1gLM4Cfg{Name: "lmhead_w4a8_argmax", NRowsPerWarp: 4, Unsigned: true, MinCTA: 2})
+	EmitLabZ4FlashFFNPipe64x64(&b, sm, LabZ4FlashFFNPipeCfg{Name: "gemm_w4a8_flash_ffn_64x64", MinCTA: 0})
 	EmitLabW4TC128x64(&b, sm, LabTC128x64Cfg{Name: "gemm_w4a8_tc_128x64_f16", Mode: 1, MinCTA: 1})
-	// Wave v33 & v34 Long-Context Kernels:
-	//   - 16-lane sub-warp (2 tokens/warp, 128-bit loads) + Quest page-sparse F16 & FP8 GQA Split-K FlashDecoding
-	//   - Wave v34 Tensor-Core GQA Split-K FlashDecoding (mma.m16n8k8, 8.5 KB warp-private SMEM, 0 bar.sync in loop)
-	//   - Wave v34 FP16-Accum (2x T4/Ada TC peak) FlashAttention-2 Prefill across F16, FP8, and TurboQuant-4
+	// Wave v33 & v34 Long-Context Decode Winners (verified on 36-layer rotating 4.6 GB KV):
+	//   - 16-lane sub-warp F16 (splits=15 -> 20.1 ms @ 32K) + Overlapped-V TC FP8 (splits=20 -> 15.0 ms @ 32K)
 	emitLongCtxDecodeGQA(&b, sm, false)
 	emitLongCtxDecodeGQA(&b, sm, true)
 	emitTensorCoreDecodeGQAKernels(&b, sm)

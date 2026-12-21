@@ -36,6 +36,9 @@ func TestCUDAOperatorProfile(t *testing.T) {
 		t.Fatalf("CUDA Load: %v", err)
 	}
 	defer e.Close()
+	if err := e.ensureKVCapacity(4096); err != nil {
+		t.Fatalf("ensureKVCapacity: %v", err)
+	}
 
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
@@ -364,7 +367,9 @@ func TestCUDAOperatorProfile(t *testing.T) {
 			}
 		})
 		guMs := timeOp(8, func() {
-			if e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp128 {
+			if e.tunePlan.UsePrefillFlashFFN {
+				e.launchMatVecW4A8FlashFFN64(cl, e.dXFP16, e.dXScale, uB)
+			} else if e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp128 {
 				e.launchMatVecW4A8GateUp128(cl, e.dXFP16, e.dXScale, uB)
 			} else if !e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp64 {
 				e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
@@ -373,7 +378,13 @@ func TestCUDAOperatorProfile(t *testing.T) {
 				e.launchMatVecI8Cached(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
 			}
 		})
-		swiMs := timeOp(8, func() { e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB) })
+		swiMs := timeOp(8, func() {
+			if e.tunePlan.UsePrefillFlashFFN {
+				e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
+			} else {
+				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
+			}
+		})
 		w2Ms := timeOp(8, func() {
 			if e.tunePlan.UsePrefillFusedEpi {
 				e.launchMatVecI8Cached(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, e.tunePlan.W2PrefillSplitK)

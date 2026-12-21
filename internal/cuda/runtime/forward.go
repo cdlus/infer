@@ -2040,15 +2040,20 @@ func (e *Engine) enqueuePrefillChunk(B int, startPos int, computeLogits bool) {
 					e.launchMatVecI8Slim(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dX, uB, 1, 1)
 				}
 			} else {
-				if e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp128 && cl.w1.PtrI8 == 0 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%64 == 0 {
-					e.launchMatVecW4A8GateUp128(cl, e.dXFP16, e.dXScale, uB)
-				} else if !e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp64 && cl.w1.PtrI8 == 0 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%64 == 0 {
-					e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
+				if e.tunePlan.UsePrefillFlashFFN && !e.Spec.UseGeGLU && cl.w1.PtrI8 == 0 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden <= 16384 && hidden%256 == 0 {
+					e.launchMatVecW4A8FlashFFN64(cl, e.dXFP16, e.dXScale, uB)
+					e.launchHad32QuantF16ToI8(e.dHB, e.dXFP16, e.dXScale, hidden, uB)
 				} else {
-					e.launchMatVecI8Cached(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
-					e.launchMatVecI8Cached(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
+					if e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp128 && cl.w1.PtrI8 == 0 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%64 == 0 {
+						e.launchMatVecW4A8GateUp128(cl, e.dXFP16, e.dXScale, uB)
+					} else if !e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp64 && cl.w1.PtrI8 == 0 && cl.w1.PtrW4 != 0 && cl.w3.PtrW4 != 0 && hidden%64 == 0 {
+						e.launchMatVecW4A8GateUp64(cl, e.dXFP16, e.dXScale, uB)
+					} else {
+						e.launchMatVecI8Cached(cl.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, uB, 3, 1)
+						e.launchMatVecI8Cached(cl.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, uB, 3, 1)
+					}
+					e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
 				}
-				e.launchSwiGLUI8IO(e.dHB, e.dHB2, e.dXFP16, e.dXScale, hidden, uB)
 				if cl.postFFNNorm.Present {
 					e.launchMatVecI8Cached(cl.w2, cudaTensor{}, e.dXFP16, e.dXScale, e.dXB2, uB, 0, 1)
 					e.launchRMSNorm(e.dXB2, cl.postFFNNorm.Ptr, e.dXB2, dim, eps, uB)
@@ -3621,7 +3626,7 @@ func (e *Engine) launchMatVecW4A8B1QKV(cl *cudaLayer, xI8, xScale driver.DeviceP
 	e.setU32(14, uint32(e.qDim))
 	e.setU32(15, uint32(e.kvDim))
 	e.setU32(16, uint32(e.Spec.Dim))
-	e.launch(e.k.matvecW4A8QKV, (totDim+7)/8, 1, 1, 32, 8, 1, 17)
+	e.launch(e.k.matvecW4A8QKV, (totDim+3)/4, 1, 1, 32, 4, 1, 17)
 }
 
 func (e *Engine) launchHad32QuantF16ToI8(inF16, outI8, outScale driver.DevicePtr, K, B uint32) {

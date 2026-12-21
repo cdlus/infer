@@ -15,7 +15,7 @@ import (
 	"github.com/cdlus/infer/internal/kvcache"
 )
 
-const cudaTunePlanVersion = 35
+const cudaTunePlanVersion = 36
 
 // CUDATunePlan stores the empirically discovered, GPU-specific optimal dispatch plan
 // produced by our 3-stage combinatorial autotuner (analytical feasibility/Pareto pruning ->
@@ -74,6 +74,7 @@ type CUDATunePlan struct {
 	UsePrefillQKV       bool   `json:"use_prefill_qkv"`        // B>=65: Fused 1-launch QKV vs 3 separate projections
 	UsePrefillGateUp128 bool   `json:"use_prefill_gateup_128"` // B>=65 (UsePrefill128): Fused 1-launch GateUp128 vs separate w1/w3
 	UsePrefillGateUp64  bool   `json:"use_prefill_gateup_64"`  // B>=65 (!UsePrefill128): Fused GateUp64 vs separate w1/w3
+	UsePrefillFlashFFN  bool   `json:"use_prefill_flash_ffn"`  // B>=65: Ping-Pong Pipelined Flash-FFN 64x64 + Had32 vs GateUp+SwiGLU
 	UsePrefillFusedEpi  bool   `json:"use_prefill_fused_epi"`  // B>=65: Fused FP16 epilogue + SplitKAddRMSNormI8 for Wo/W2
 	WoPrefillSplitK     uint32 `json:"wo_prefill_splitk"`      // B>=65 optimal Split-K for Wo (when UsePrefillFusedEpi)
 	W2PrefillSplitK     uint32 `json:"w2_prefill_splitk"`      // B>=65 optimal Split-K for W2 (when UsePrefillFusedEpi)
@@ -1006,6 +1007,30 @@ func (e *Engine) runCombinatorialAutoTune() {
 				) == 1
 				e.tunePlan.UsePrefillGateUp128 = false
 				e.tunePlan.UsePrefillGateUp64 = false
+			}
+			// Wave v35: Compete Ping-Pong Pipelined Flash-FFN 64x64 + Had32 head-to-head vs winning GateUp + SwiGLU!
+			if !e.Spec.UseGeGLU && hidden <= 16384 && hidden%256 == 0 {
+				tmpI8 := e.dHB2
+				tmpSc := e.dXB
+				e.tunePlan.UsePrefillFlashFFN = competeGraphs(burstLayers, 2,
+					func(l *cudaLayer) {
+						if e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp128 {
+							e.launchMatVecW4A8GateUp128(l, e.dXFP16, e.dXScale, prefillB)
+						} else if !e.tunePlan.UsePrefill128 && e.tunePlan.UsePrefillGateUp64 {
+							e.launchMatVecW4A8GateUp64(l, e.dXFP16, e.dXScale, prefillB)
+						} else {
+							e.launchMatVecI8CachedTile(l.w1, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB, prefillB, 3, 1, e.tunePlan.UsePrefill128)
+							e.launchMatVecI8CachedTile(l.w3, cudaTensor{}, e.dXFP16, e.dXScale, e.dHB2, prefillB, 3, 1, e.tunePlan.UsePrefill128)
+						}
+						e.launchSwiGLUI8IO(e.dHB, e.dHB2, tmpI8, tmpSc, hidden, prefillB)
+					},
+					func(l *cudaLayer) {
+						e.launchMatVecW4A8FlashFFN64(l, e.dXFP16, e.dXScale, prefillB)
+						e.launchHad32QuantF16ToI8(e.dHB, tmpI8, tmpSc, hidden, prefillB)
+					},
+				) == 1
+			} else {
+				e.tunePlan.UsePrefillFlashFFN = false
 			}
 
 			if qDim%64 == 0 && kvDim%64 == 0 {
