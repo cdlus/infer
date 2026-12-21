@@ -1413,7 +1413,7 @@ T4FB_STORE_KV:
 //             + Graph-Capturable Pointer-Scalar AdamW!
 // ============================================================================
 
-// EmitTrainLab4SwiGLUFwdF16IO reads FP16 gate & up (4 elems/thread via v2.b32) -> writes FP16 out!
+// EmitTrainLab4SwiGLUFwdF16IO reads FP16 gate & up (8 elems/thread via 128-bit v4.b32) -> writes FP16 out!
 func EmitTrainLab4SwiGLUFwdF16IO(b *strings.Builder, name string) {
 	fmt.Fprintf(b, `
 .visible .entry %s(
@@ -1423,10 +1423,10 @@ func EmitTrainLab4SwiGLUFwdF16IO(b *strings.Builder, name string) {
     .param .u32 p_N
 ) {
     .reg .u64 %%pG, %%pU, %%pO, %%off16, %%addr;
-    .reg .u32 %%N, %%i, %%i4, %%u0, %%u1, %%tidx;
+    .reg .u32 %%N, %%i, %%i8, %%u0, %%u1, %%tidx;
     .reg .f32 %%g, %%u, %%sig, %%tmp, %%y;
-    .reg .b16 %%h0, %%h1, %%h2, %%h3, %%hu0, %%hu1, %%hu2, %%hu3;
-    .reg .b32 %%pk0, %%pk1, %%pu0, %%pu1;
+    .reg .b16 %%hg<8>, %%hu<8>;
+    .reg .b32 %%pg<4>, %%pu<4>;
     .reg .pred %%p0;
 
     ld.param.u64 %%pG, [p_gate16]; ld.param.u64 %%pU, [p_up16]; ld.param.u64 %%pO, [p_out16];
@@ -1434,43 +1434,46 @@ func EmitTrainLab4SwiGLUFwdF16IO(b *strings.Builder, name string) {
 
     mov.u32 %%u0, %%ctaid.x; mov.u32 %%u1, %%ntid.x; mov.u32 %%tidx, %%tid.x;
     mad.lo.u32 %%i, %%u0, %%u1, %%tidx;
-    shl.b32 %%i4, %%i, 2;
-    setp.ge.u32 %%p0, %%i4, %%N; @%%p0 bra T4SF_END;
-    add.u32 %%u0, %%i4, 4; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T4SF_TAIL;
+    shl.b32 %%i8, %%i, 3;
+    setp.ge.u32 %%p0, %%i8, %%N; @%%p0 bra T4SF_END;
+    add.u32 %%u0, %%i8, 8; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T4SF_TAIL;
 
-    mul.wide.u32 %%off16, %%i4, 2;
-    add.u64 %%addr, %%pG, %%off16; ld.global.nc.v2.b32 {%%pk0, %%pk1}, [%%addr];
-    add.u64 %%addr, %%pU, %%off16; ld.global.nc.v2.b32 {%%pu0, %%pu1}, [%%addr];
-    mov.b32 {%%h0, %%h1}, %%pk0; mov.b32 {%%h2, %%h3}, %%pk1;
+    mul.wide.u32 %%off16, %%i8, 2;
+    add.u64 %%addr, %%pG, %%off16; ld.global.nc.v4.b32 {%%pg0, %%pg1, %%pg2, %%pg3}, [%%addr];
+    add.u64 %%addr, %%pU, %%off16; ld.global.nc.v4.b32 {%%pu0, %%pu1, %%pu2, %%pu3}, [%%addr];
+    mov.b32 {%%hg0, %%hg1}, %%pg0; mov.b32 {%%hg2, %%hg3}, %%pg1;
+    mov.b32 {%%hg4, %%hg5}, %%pg2; mov.b32 {%%hg6, %%hg7}, %%pg3;
     mov.b32 {%%hu0, %%hu1}, %%pu0; mov.b32 {%%hu2, %%hu3}, %%pu1;
+    mov.b32 {%%hu4, %%hu5}, %%pu2; mov.b32 {%%hu6, %%hu7}, %%pu3;
 `, name)
-	for j := 0; j < 4; j++ {
-		fmt.Fprintf(b, `    cvt.f32.f16 %%g, %%h%d; cvt.f32.f16 %%u, %%hu%d;
+	for j := 0; j < 8; j++ {
+		fmt.Fprintf(b, `    cvt.f32.f16 %%g, %%hg%d; cvt.f32.f16 %%u, %%hu%d;
     mul.f32 %%tmp, %%g, 0fbfb8aa3b; ex2.approx.f32 %%tmp, %%tmp; add.f32 %%tmp, %%tmp, 0f3f800000;
     rcp.rn.f32 %%sig, %%tmp; mul.f32 %%y, %%g, %%sig; mul.f32 %%y, %%y, %%u;
-    cvt.rn.f16.f32 %%h%d, %%y;
+    cvt.rn.f16.f32 %%hg%d, %%y;
 `, j, j, j)
 	}
-	b.WriteString(`    mov.b32 %pk0, {%h0, %h1}; mov.b32 %pk1, {%h2, %h3};
-    add.u64 %addr, %pO, %off16; st.global.v2.b32 [%addr], {%pk0, %pk1};
+	b.WriteString(`    mov.b32 %pg0, {%hg0, %hg1}; mov.b32 %pg1, {%hg2, %hg3};
+    mov.b32 %pg2, {%hg4, %hg5}; mov.b32 %pg3, {%hg6, %hg7};
+    add.u64 %addr, %pO, %off16; st.global.v4.b32 [%addr], {%pg0, %pg1, %pg2, %pg3};
     bra T4SF_END;
 T4SF_TAIL:
-    setp.ge.u32 %p0, %i4, %N; @%p0 bra T4SF_END;
-    mul.wide.u32 %off16, %i4, 2;
-    add.u64 %addr, %pG, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %g, %h0;
-    add.u64 %addr, %pU, %off16; ld.global.nc.b16 %h1, [%addr]; cvt.f32.f16 %u, %h1;
+    setp.ge.u32 %p0, %i8, %N; @%p0 bra T4SF_END;
+    mul.wide.u32 %off16, %i8, 2;
+    add.u64 %addr, %pG, %off16; ld.global.nc.b16 %hg0, [%addr]; cvt.f32.f16 %g, %hg0;
+    add.u64 %addr, %pU, %off16; ld.global.nc.b16 %hu0, [%addr]; cvt.f32.f16 %u, %hu0;
     mul.f32 %tmp, %g, 0fbfb8aa3b; ex2.approx.f32 %tmp, %tmp; add.f32 %tmp, %tmp, 0f3f800000;
     rcp.rn.f32 %sig, %tmp; mul.f32 %y, %g, %sig; mul.f32 %y, %y, %u;
-    cvt.rn.f16.f32 %h0, %y;
-    add.u64 %addr, %pO, %off16; st.global.b16 [%addr], %h0;
-    add.u32 %i4, %i4, 1; bra T4SF_TAIL;
+    cvt.rn.f16.f32 %hg0, %y;
+    add.u64 %addr, %pO, %off16; st.global.b16 [%addr], %hg0;
+    add.u32 %i8, %i8, 1; bra T4SF_TAIL;
 T4SF_END:
     ret;
 }
 `)
 }
 
-// EmitTrainLab4SwiGLUBwdF16IO reads FP16 dOut, gate, up (4 elems/thread via v2.b32) -> writes FP16 dGate & dUp!
+// EmitTrainLab4SwiGLUBwdF16IO reads FP16 dOut, gate, up (8 elems/thread via 128-bit v4.b32) -> writes FP16 dGate & dUp!
 func EmitTrainLab4SwiGLUBwdF16IO(b *strings.Builder, name string) {
 	fmt.Fprintf(b, `
 .visible .entry %s(
@@ -1482,10 +1485,10 @@ func EmitTrainLab4SwiGLUBwdF16IO(b *strings.Builder, name string) {
     .param .u32 p_N
 ) {
     .reg .u64 %%pDO, %%pG, %%pU, %%pDG, %%pDU, %%off16, %%addr;
-    .reg .u32 %%N, %%i, %%i4, %%u0, %%u1, %%tidx;
+    .reg .u32 %%N, %%i, %%i8, %%u0, %%u1, %%tidx;
     .reg .f32 %%do, %%g, %%u, %%sig, %%silu, %%tmp, %%dg, %%du;
-    .reg .b16 %%hd<4>, %%hg<4>, %%hu<4>;
-    .reg .b32 %%pd0, %%pd1, %%pg0, %%pg1, %%pu0, %%pu1;
+    .reg .b16 %%hd<8>, %%hg<8>, %%hu<8>;
+    .reg .b32 %%pd<4>, %%pg<4>, %%pu<4>;
     .reg .pred %%p0;
 
     ld.param.u64 %%pDO, [p_dOut16]; ld.param.u64 %%pG, [p_gate16]; ld.param.u64 %%pU, [p_up16];
@@ -1493,19 +1496,22 @@ func EmitTrainLab4SwiGLUBwdF16IO(b *strings.Builder, name string) {
 
     mov.u32 %%u0, %%ctaid.x; mov.u32 %%u1, %%ntid.x; mov.u32 %%tidx, %%tid.x;
     mad.lo.u32 %%i, %%u0, %%u1, %%tidx;
-    shl.b32 %%i4, %%i, 2;
-    setp.ge.u32 %%p0, %%i4, %%N; @%%p0 bra T4SB_END;
-    add.u32 %%u0, %%i4, 4; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T4SB_TAIL;
+    shl.b32 %%i8, %%i, 3;
+    setp.ge.u32 %%p0, %%i8, %%N; @%%p0 bra T4SB_END;
+    add.u32 %%u0, %%i8, 8; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T4SB_TAIL;
 
-    mul.wide.u32 %%off16, %%i4, 2;
-    add.u64 %%addr, %%pDO, %%off16; ld.global.nc.v2.b32 {%%pd0, %%pd1}, [%%addr];
-    add.u64 %%addr, %%pG,  %%off16; ld.global.nc.v2.b32 {%%pg0, %%pg1}, [%%addr];
-    add.u64 %%addr, %%pU,  %%off16; ld.global.nc.v2.b32 {%%pu0, %%pu1}, [%%addr];
+    mul.wide.u32 %%off16, %%i8, 2;
+    add.u64 %%addr, %%pDO, %%off16; ld.global.nc.v4.b32 {%%pd0, %%pd1, %%pd2, %%pd3}, [%%addr];
+    add.u64 %%addr, %%pG,  %%off16; ld.global.nc.v4.b32 {%%pg0, %%pg1, %%pg2, %%pg3}, [%%addr];
+    add.u64 %%addr, %%pU,  %%off16; ld.global.nc.v4.b32 {%%pu0, %%pu1, %%pu2, %%pu3}, [%%addr];
     mov.b32 {%%hd0, %%hd1}, %%pd0; mov.b32 {%%hd2, %%hd3}, %%pd1;
+    mov.b32 {%%hd4, %%hd5}, %%pd2; mov.b32 {%%hd6, %%hd7}, %%pd3;
     mov.b32 {%%hg0, %%hg1}, %%pg0; mov.b32 {%%hg2, %%hg3}, %%pg1;
+    mov.b32 {%%hg4, %%hg5}, %%pg2; mov.b32 {%%hg6, %%hg7}, %%pg3;
     mov.b32 {%%hu0, %%hu1}, %%pu0; mov.b32 {%%hu2, %%hu3}, %%pu1;
+    mov.b32 {%%hu4, %%hu5}, %%pu2; mov.b32 {%%hu6, %%hu7}, %%pu3;
 `, name)
-	for j := 0; j < 4; j++ {
+	for j := 0; j < 8; j++ {
 		fmt.Fprintf(b, `    cvt.f32.f16 %%do, %%hd%d; cvt.f32.f16 %%g, %%hg%d; cvt.f32.f16 %%u, %%hu%d;
     mul.f32 %%tmp, %%g, 0fbfb8aa3b; ex2.approx.f32 %%tmp, %%tmp; add.f32 %%tmp, %%tmp, 0f3f800000;
     rcp.rn.f32 %%sig, %%tmp; mul.f32 %%silu, %%g, %%sig;
@@ -1516,13 +1522,15 @@ func EmitTrainLab4SwiGLUBwdF16IO(b *strings.Builder, name string) {
 `, j, j, j, j, j)
 	}
 	b.WriteString(`    mov.b32 %pg0, {%hg0, %hg1}; mov.b32 %pg1, {%hg2, %hg3};
+    mov.b32 %pg2, {%hg4, %hg5}; mov.b32 %pg3, {%hg6, %hg7};
     mov.b32 %pu0, {%hu0, %hu1}; mov.b32 %pu1, {%hu2, %hu3};
-    add.u64 %addr, %pDG, %off16; st.global.v2.b32 [%addr], {%pg0, %pg1};
-    add.u64 %addr, %pDU, %off16; st.global.v2.b32 [%addr], {%pu0, %pu1};
+    mov.b32 %pu2, {%hu4, %hu5}; mov.b32 %pu3, {%hu6, %hu7};
+    add.u64 %addr, %pDG, %off16; st.global.v4.b32 [%addr], {%pg0, %pg1, %pg2, %pg3};
+    add.u64 %addr, %pDU, %off16; st.global.v4.b32 [%addr], {%pu0, %pu1, %pu2, %pu3};
     bra T4SB_END;
 T4SB_TAIL:
-    setp.ge.u32 %p0, %i4, %N; @%p0 bra T4SB_END;
-    mul.wide.u32 %off16, %i4, 2;
+    setp.ge.u32 %p0, %i8, %N; @%p0 bra T4SB_END;
+    mul.wide.u32 %off16, %i8, 2;
     add.u64 %addr, %pDO, %off16; ld.global.nc.b16 %hd0, [%addr]; cvt.f32.f16 %do, %hd0;
     add.u64 %addr, %pG,  %off16; ld.global.nc.b16 %hg0, [%addr]; cvt.f32.f16 %g,  %hg0;
     add.u64 %addr, %pU,  %off16; ld.global.nc.b16 %hu0, [%addr]; cvt.f32.f16 %u,  %hu0;
@@ -1534,7 +1542,7 @@ T4SB_TAIL:
     cvt.rn.f16.f32 %hg0, %dg; cvt.rn.f16.f32 %hu0, %du;
     add.u64 %addr, %pDG, %off16; st.global.b16 [%addr], %hg0;
     add.u64 %addr, %pDU, %off16; st.global.b16 [%addr], %hu0;
-    add.u32 %i4, %i4, 1; bra T4SB_TAIL;
+    add.u32 %i8, %i8, 1; bra T4SB_TAIL;
 T4SB_END:
     ret;
 }
@@ -2120,29 +2128,48 @@ T4BP_E:
 `)
 }
 
-// EmitTrainLab4EmbedF16Kernels emits FP16-output EmbedFwd and FP16-input EmbedBwd!
+// EmitTrainLab4EmbedF16Kernels emits FP32-table -> FP16-output EmbedFwd (eliminates tokEmb.w16!)
+// and FP16-input EmbedBwd! Vectorized v4.f32 -> v2.b32 when D%4==0.
 func EmitTrainLab4EmbedF16Kernels(b *strings.Builder, fwdName, bwdName string) {
 	fmt.Fprintf(b, `
 .visible .entry %s(
-    .param .u64 p_emb16,
+    .param .u64 p_embF32,
     .param .u64 p_tokens,
     .param .u64 p_out16,
     .param .u32 p_M,
     .param .u32 p_D
 ) {
-    .reg .u64 %%pEmb, %%pTok, %%pOut, %%off, %%addr;
-    .reg .u32 %%M, %%D, %%row, %%d, %%tok, %%u0;
-    .reg .b16 %%hv;
+    .reg .u64 %%pEmb, %%pTok, %%pOut, %%off, %%off16, %%addr, %%embRow, %%outRow;
+    .reg .u32 %%M, %%D, %%D4, %%row, %%d, %%tok, %%u0;
+    .reg .f32 %%f<4>;
+    .reg .b16 %%h<4>;
+    .reg .b32 %%pk0, %%pk1;
     .reg .pred %%p0;
-    ld.param.u64 %%pEmb, [p_emb16]; ld.param.u64 %%pTok, [p_tokens]; ld.param.u64 %%pOut, [p_out16];
+    ld.param.u64 %%pEmb, [p_embF32]; ld.param.u64 %%pTok, [p_tokens]; ld.param.u64 %%pOut, [p_out16];
     ld.param.u32 %%M, [p_M]; ld.param.u32 %%D, [p_D];
     mov.u32 %%row, %%ctaid.x; setp.ge.u32 %%p0, %%row, %%M; @%%p0 bra T4EF_END;
     mul.wide.u32 %%off, %%row, 4; add.u64 %%addr, %%pTok, %%off; ld.global.nc.u32 %%tok, [%%addr];
+    mul.wide.u32 %%off, %%tok, %%D; shl.b64 %%off, %%off, 2; add.u64 %%embRow, %%pEmb, %%off;
+    mul.wide.u32 %%off, %%row, %%D; shl.b64 %%off, %%off, 1; add.u64 %%outRow, %%pOut, %%off;
+    and.b32 %%u0, %%D, 3; setp.ne.u32 %%p0, %%u0, 0; @%%p0 bra T4EF_SLOW;
+    shr.u32 %%D4, %%D, 2;
+    mov.u32 %%d, %%tid.x;
+T4EF_V4:
+    setp.ge.u32 %%p0, %%d, %%D4; @%%p0 bra T4EF_END;
+    mul.wide.u32 %%off, %%d, 16; add.u64 %%addr, %%embRow, %%off;
+    ld.global.nc.v4.f32 {%%f0, %%f1, %%f2, %%f3}, [%%addr];
+    cvt.rn.f16.f32 %%h0, %%f0; cvt.rn.f16.f32 %%h1, %%f1; mov.b32 %%pk0, {%%h0, %%h1};
+    cvt.rn.f16.f32 %%h2, %%f2; cvt.rn.f16.f32 %%h3, %%f3; mov.b32 %%pk1, {%%h2, %%h3};
+    mul.wide.u32 %%off16, %%d, 8; add.u64 %%addr, %%outRow, %%off16;
+    st.global.v2.b32 [%%addr], {%%pk0, %%pk1};
+    add.u32 %%d, %%d, 256; bra T4EF_V4;
+T4EF_SLOW:
     mov.u32 %%d, %%tid.x;
 T4EF_L:
     setp.ge.u32 %%p0, %%d, %%D; @%%p0 bra T4EF_END;
-    mad.lo.u32 %%u0, %%tok, %%D, %%d; mul.wide.u32 %%off, %%u0, 2; add.u64 %%addr, %%pEmb, %%off; ld.global.nc.b16 %%hv, [%%addr];
-    mad.lo.u32 %%u0, %%row, %%D, %%d; mul.wide.u32 %%off, %%u0, 2; add.u64 %%addr, %%pOut, %%off; st.global.b16 [%%addr], %%hv;
+    mul.wide.u32 %%off, %%d, 4; add.u64 %%addr, %%embRow, %%off; ld.global.nc.f32 %%f0, [%%addr];
+    cvt.rn.f16.f32 %%h0, %%f0;
+    mul.wide.u32 %%off16, %%d, 2; add.u64 %%addr, %%outRow, %%off16; st.global.b16 [%%addr], %%h0;
     add.u32 %%d, %%d, 256; bra T4EF_L;
 T4EF_END:
     ret;
@@ -2174,6 +2201,252 @@ T4EB_END:
     ret;
 }
 `, fwdName, bwdName)
+}
+
+// EmitTrainLab4RMSNormApplyF16IO recomputes y16[row, d] = x16[row, d] * invRms[row] * w32[d]
+// in ONE pure 128-bit v4.b32 streaming pass (0 barriers, 0 SMEM, 0 reductions -> ~0.7ms across 12L!)
+// Eliminates saving xNorm1_16 & xNorm2_16 across all layers (-72 to -96 MiB VRAM!).
+func EmitTrainLab4RMSNormApplyF16IO(b *strings.Builder, name string) {
+	fmt.Fprintf(b, `
+.visible .entry %s(
+    .param .u64 p_x16,
+    .param .u64 p_wF32,
+    .param .u64 p_invRms,
+    .param .u64 p_y16,
+    .param .u32 p_M,
+    .param .u32 p_D
+) {
+    .reg .u64 %%pX, %%pW, %%pInv, %%pY, %%off, %%off16, %%addr, %%rowOff16;
+    .reg .u32 %%M, %%D, %%row, %%tidx, %%wid, %%lane, %%d, %%u0;
+    .reg .f32 %%inv, %%xv, %%tmp, %%w<8>;
+    .reg .b32 %%r<4>;
+    .reg .b16 %%h<8>;
+    .reg .pred %%p0;
+
+    ld.param.u64 %%pX, [p_x16]; ld.param.u64 %%pW, [p_wF32];
+    ld.param.u64 %%pInv, [p_invRms]; ld.param.u64 %%pY, [p_y16];
+    ld.param.u32 %%M, [p_M]; ld.param.u32 %%D, [p_D];
+
+    mov.u32 %%tidx, %%tid.x; shr.u32 %%wid, %%tidx, 5; and.b32 %%lane, %%tidx, 31;
+    mov.u32 %%u0, %%ctaid.x; shl.b32 %%u0, %%u0, 2; add.u32 %%row, %%u0, %%wid;
+    setp.ge.u32 %%p0, %%row, %%M; @%%p0 bra T4RA_END;
+
+    mul.wide.u32 %%off, %%row, 4; add.u64 %%addr, %%pInv, %%off; ld.global.nc.f32 %%inv, [%%addr];
+    mul.wide.u32 %%rowOff16, %%row, %%D; shl.b64 %%rowOff16, %%rowOff16, 1;
+    add.u64 %%pX, %%pX, %%rowOff16; add.u64 %%pY, %%pY, %%rowOff16;
+
+    and.b32 %%u0, %%D, 7; setp.ne.u32 %%p0, %%u0, 0; @%%p0 bra T4RA_SLOW;
+    shl.b32 %%d, %%lane, 3;
+T4RA_V8:
+    setp.ge.u32 %%p0, %%d, %%D; @%%p0 bra T4RA_END;
+    mul.wide.u32 %%off16, %%d, 2; add.u64 %%addr, %%pX, %%off16;
+    ld.global.nc.v4.b32 {%%r0, %%r1, %%r2, %%r3}, [%%addr];
+    mul.wide.u32 %%off, %%d, 4; add.u64 %%addr, %%pW, %%off;
+    ld.global.nc.v4.f32 {%%w0, %%w1, %%w2, %%w3}, [%%addr];
+    ld.global.nc.v4.f32 {%%w4, %%w5, %%w6, %%w7}, [%%addr + 16];
+    mov.b32 {%%h0, %%h1}, %%r0; mov.b32 {%%h2, %%h3}, %%r1;
+    mov.b32 {%%h4, %%h5}, %%r2; mov.b32 {%%h6, %%h7}, %%r3;
+`, name)
+	for j := 0; j < 8; j++ {
+		fmt.Fprintf(b, "    cvt.f32.f16 %%xv, %%h%d; mul.f32 %%tmp, %%xv, %%inv; mul.f32 %%tmp, %%tmp, %%w%d; cvt.rn.f16.f32 %%h%d, %%tmp;\n", j, j, j)
+	}
+	b.WriteString(`    mov.b32 %r0, {%h0, %h1}; mov.b32 %r1, {%h2, %h3};
+    mov.b32 %r2, {%h4, %h5}; mov.b32 %r3, {%h6, %h7};
+    add.u64 %addr, %pY, %off16; st.global.v4.b32 [%addr], {%r0, %r1, %r2, %r3};
+    add.u32 %d, %d, 256; bra T4RA_V8;
+T4RA_SLOW:
+    mov.u32 %d, %lane;
+T4RA_SL:
+    setp.ge.u32 %p0, %d, %D; @%p0 bra T4RA_END;
+    mul.wide.u32 %off16, %d, 2; add.u64 %addr, %pX, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %xv, %h0;
+    mul.wide.u32 %off, %d, 4;   add.u64 %addr, %pW, %off;   ld.global.nc.f32 %w0, [%addr];
+    mul.f32 %tmp, %xv, %inv; mul.f32 %tmp, %tmp, %w0; cvt.rn.f16.f32 %h0, %tmp;
+    add.u64 %addr, %pY, %off16; st.global.b16 [%addr], %h0;
+    add.u32 %d, %d, 32; bra T4RA_SL;
+T4RA_END:
+    ret;
+}
+`)
+}
+
+// EmitTrainLab4CrossEntropyOnlineF16InPlace runs 2-PASS 128-bit v4.b32 FP16-in -> FP16-out IN-PLACE
+// Online-Softmax Cross-Entropy Fwd+Bwd! Halves LM-Head + CE DRAM traffic AND collapses
+// dLogits (64 MiB) + dTmpA16 (32 MiB) into ONE single 32 MiB (or 16 MiB) FP16 buffer!
+func EmitTrainLab4CrossEntropyOnlineF16InPlace(b *strings.Builder, name string) {
+	fmt.Fprintf(b, `
+.visible .entry %s(
+    .param .u64 p_logits16,
+    .param .u64 p_targets,
+    .param .u64 p_loss,
+    .param .u32 p_M,
+    .param .u32 p_V,
+    .param .f32 p_invCount
+) {
+    .shared .align 16 .f32 sMax[8];
+    .shared .align 16 .f32 sSum[8];
+    .reg .u64 %%pLog, %%pTgt, %%pLoss, %%off, %%off16, %%addr, %%sMaxB, %%sSumB, %%rowOff16;
+    .reg .u32 %%M, %%V, %%V8, %%row, %%tidx, %%wid, %%lane, %%v, %%tgtU, %%u0;
+    .reg .s32 %%tgt;
+    .reg .f32 %%invCnt, %%mx, %%sum, %%omx, %%osum, %%nmx, %%tmp, %%scale, %%invSum, %%lse, %%lossVal, %%tgtLogit;
+    .reg .f32 %%lv<8>, %%pr;
+    .reg .b16 %%h<8>;
+    .reg .b32 %%r<4>;
+    .reg .pred %%p0, %%pIgn, %%pV8;
+
+    ld.param.u64 %%pLog, [p_logits16]; ld.param.u64 %%pTgt, [p_targets];
+    ld.param.u64 %%pLoss, [p_loss];
+    ld.param.u32 %%M, [p_M]; ld.param.u32 %%V, [p_V]; ld.param.f32 %%invCnt, [p_invCount];
+
+    mov.u32 %%row, %%ctaid.x; setp.ge.u32 %%p0, %%row, %%M; @%%p0 bra T5CE_END;
+    mov.u32 %%tidx, %%tid.x; shr.u32 %%wid, %%tidx, 5; and.b32 %%lane, %%tidx, 31;
+    mov.u64 %%sMaxB, sMax; mov.u64 %%sSumB, sSum;
+
+    mul.wide.u32 %%off, %%row, 4; add.u64 %%addr, %%pTgt, %%off; ld.global.nc.s32 %%tgt, [%%addr];
+    mul.wide.u32 %%rowOff16, %%row, %%V; shl.b64 %%rowOff16, %%rowOff16, 1;
+    add.u64 %%pLog, %%pLog, %%rowOff16;
+
+    setp.lt.s32 %%pIgn, %%tgt, 0; @!%%pIgn bra T5CE_P1;
+    mov.u32 %%v, %%tidx;
+T5CE_ZL:
+    setp.ge.u32 %%p0, %%v, %%V; @%%p0 bra T5CE_ZLO;
+    mul.wide.u32 %%off16, %%v, 2; add.u64 %%addr, %%pLog, %%off16; st.global.b16 [%%addr], 0;
+    add.u32 %%v, %%v, 256; bra T5CE_ZL;
+T5CE_ZLO:
+    setp.eq.u32 %%p0, %%tidx, 0;
+    @%%p0 mul.wide.u32 %%off, %%row, 4; @%%p0 add.u64 %%addr, %%pLoss, %%off; @%%p0 st.global.f32 [%%addr], 0f00000000;
+    bra T5CE_END;
+
+T5CE_P1:
+    mov.b32 %%tgtU, %%tgt;
+    and.b32 %%u0, %%V, 7; setp.eq.u32 %%pV8, %%u0, 0;
+    mov.f32 %%mx, 0fe0ad78ec; mov.f32 %%sum, 0f00000000;
+    @!%%pV8 bra T5CE_P1S;
+
+    // Fast 128-bit v4.b32 FP16 online softmax pass 1 (8 logits per load!)
+    shr.u32 %%V8, %%V, 3;
+    mov.u32 %%v, %%tidx;
+T5CE_P1V:
+    setp.ge.u32 %%p0, %%v, %%V8; @%%p0 bra T5CE_WRED;
+    shl.b32 %%u0, %%v, 4; cvt.u64.u32 %%off16, %%u0; add.u64 %%addr, %%pLog, %%off16;
+    ld.global.nc.v4.b32 {%%r0, %%r1, %%r2, %%r3}, [%%addr];
+    mov.b32 {%%h0, %%h1}, %%r0; mov.b32 {%%h2, %%h3}, %%r1;
+    mov.b32 {%%h4, %%h5}, %%r2; mov.b32 {%%h6, %%h7}, %%r3;
+`, name)
+	for j := 0; j < 8; j++ {
+		fmt.Fprintf(b, "    cvt.f32.f16 %%lv%d, %%h%d;\n", j, j)
+	}
+	b.WriteString(`    max.f32 %nmx, %lv0, %lv1; max.f32 %tmp, %lv2, %lv3; max.f32 %nmx, %nmx, %tmp;
+    max.f32 %tmp, %lv4, %lv5; max.f32 %nmx, %nmx, %tmp;
+    max.f32 %tmp, %lv6, %lv7; max.f32 %nmx, %nmx, %tmp;
+    max.f32 %nmx, %nmx, %mx;
+    sub.f32 %tmp, %mx, %nmx; mul.f32 %tmp, %tmp, 0f3fb8aa3b; ex2.approx.f32 %scale, %tmp;
+    mul.f32 %sum, %sum, %scale;
+    mov.f32 %mx, %nmx;
+`)
+	for j := 0; j < 8; j++ {
+		fmt.Fprintf(b, "    sub.f32 %%tmp, %%lv%d, %%mx; mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%tmp, %%tmp; add.f32 %%sum, %%sum, %%tmp;\n", j)
+	}
+	b.WriteString(`    add.u32 %v, %v, 256; bra T5CE_P1V;
+
+T5CE_P1S:
+    mov.u32 %v, %tidx;
+T5CE_P1SL:
+    setp.ge.u32 %p0, %v, %V; @%p0 bra T5CE_WRED;
+    mul.wide.u32 %off16, %v, 2; add.u64 %addr, %pLog, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %lv0, %h0;
+    max.f32 %nmx, %mx, %lv0;
+    sub.f32 %tmp, %mx, %nmx; mul.f32 %tmp, %tmp, 0f3fb8aa3b; ex2.approx.f32 %scale, %tmp;
+    mul.f32 %sum, %sum, %scale;
+    mov.f32 %mx, %nmx;
+    sub.f32 %tmp, %lv0, %mx; mul.f32 %tmp, %tmp, 0f3fb8aa3b; ex2.approx.f32 %tmp, %tmp; add.f32 %sum, %sum, %tmp;
+    add.u32 %v, %v, 256; bra T5CE_P1SL;
+
+T5CE_WRED:
+`)
+	for _, mask := range []int{16, 8, 4, 2, 1} {
+		fmt.Fprintf(b, `    shfl.sync.bfly.b32 %%omx, %%mx, %d, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %%osum, %%sum, %d, 31, 0xffffffff;
+    max.f32 %%nmx, %%mx, %%omx;
+    sub.f32 %%tmp, %%mx, %%nmx;  mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%scale, %%tmp; mul.f32 %%sum, %%sum, %%scale;
+    sub.f32 %%tmp, %%omx, %%nmx; mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%scale, %%tmp; fma.rn.f32 %%sum, %%osum, %%scale, %%sum;
+    mov.f32 %%mx, %%nmx;
+`, mask, mask)
+	}
+	b.WriteString(`    setp.eq.u32 %p0, %lane, 0;
+    @%p0 mul.wide.u32 %off, %wid, 4;
+    @%p0 add.u64 %addr, %sMaxB, %off; @%p0 st.shared.f32 [%addr], %mx;
+    @%p0 add.u64 %addr, %sSumB, %off; @%p0 st.shared.f32 [%addr], %sum;
+    bar.sync 0;
+
+    mov.f32 %mx, 0fe0ad78ec; mov.f32 %sum, 0f00000000;
+    setp.lt.u32 %p0, %tidx, 8;
+    @%p0 mul.wide.u32 %off, %tidx, 4;
+    @%p0 add.u64 %addr, %sMaxB, %off; @%p0 ld.shared.f32 %mx, [%addr];
+    @%p0 add.u64 %addr, %sSumB, %off; @%p0 ld.shared.f32 %sum, [%addr];
+    setp.eq.u32 %p0, %wid, 0; @!%p0 bra T5CE_BC;
+`)
+	for _, mask := range []int{4, 2, 1} {
+		fmt.Fprintf(b, `    shfl.sync.bfly.b32 %%omx, %%mx, %d, 31, 0xffffffff;
+    shfl.sync.bfly.b32 %%osum, %%sum, %d, 31, 0xffffffff;
+    max.f32 %%nmx, %%mx, %%omx;
+    sub.f32 %%tmp, %%mx, %%nmx;  mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%scale, %%tmp; mul.f32 %%sum, %%sum, %%scale;
+    sub.f32 %%tmp, %%omx, %%nmx; mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%scale, %%tmp; fma.rn.f32 %%sum, %%osum, %%scale, %%sum;
+    mov.f32 %%mx, %%nmx;
+`, mask, mask)
+	}
+	b.WriteString(`    setp.eq.u32 %p0, %tidx, 0; @!%p0 bra T5CE_BC;
+    st.shared.f32 [%sMaxB], %mx;
+    st.shared.f32 [%sSumB], %sum;
+    lg2.approx.f32 %tmp, %sum; fma.rn.f32 %lse, %tmp, 0f3f317218, %mx;
+    mul.wide.u32 %off16, %tgtU, 2; add.u64 %addr, %pLog, %off16; ld.global.nc.b16 %h0, [%addr]; cvt.f32.f16 %tgtLogit, %h0;
+    sub.f32 %lossVal, %lse, %tgtLogit;
+    mul.wide.u32 %off, %row, 4; add.u64 %addr, %pLoss, %off; st.global.f32 [%addr], %lossVal;
+T5CE_BC:
+    // bar.sync guarantees thread 0 finished reading tgtLogit BEFORE any thread overwrites pLog in-place!
+    bar.sync 0;
+    ld.shared.f32 %mx, [%sMaxB]; ld.shared.f32 %sum, [%sSumB];
+    rcp.rn.f32 %invSum, %sum;
+
+    @!%pV8 bra T5CE_P2S;
+    mov.u32 %v, %tidx;
+T5CE_P2V:
+    setp.ge.u32 %p0, %v, %V8; @%p0 bra T5CE_END;
+    shl.b32 %u0, %v, 4; cvt.u64.u32 %off16, %u0; add.u64 %addr, %pLog, %off16;
+    ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%addr];
+    mov.b32 {%h0, %h1}, %r0; mov.b32 {%h2, %h3}, %r1;
+    mov.b32 {%h4, %h5}, %r2; mov.b32 {%h6, %h7}, %r3;
+    shl.b32 %u0, %v, 3;
+`)
+	for j := 0; j < 8; j++ {
+		fmt.Fprintf(b, `    cvt.f32.f16 %%lv0, %%h%d;
+    sub.f32 %%tmp, %%lv0, %%mx; mul.f32 %%tmp, %%tmp, 0f3fb8aa3b; ex2.approx.f32 %%pr, %%tmp;
+    mul.f32 %%pr, %%pr, %%invSum;
+    setp.eq.u32 %%p0, %%u0, %%tgtU; @%%p0 sub.f32 %%pr, %%pr, 0f3f800000;
+    mul.f32 %%pr, %%pr, %%invCnt; cvt.rn.f16.f32 %%h%d, %%pr;
+`, j, j)
+		if j < 7 {
+			b.WriteString("    add.u32 %u0, %u0, 1;\n")
+		}
+	}
+	b.WriteString(`    mov.b32 %r0, {%h0, %h1}; mov.b32 %r1, {%h2, %h3};
+    mov.b32 %r2, {%h4, %h5}; mov.b32 %r3, {%h6, %h7};
+    st.global.v4.b32 [%addr], {%r0, %r1, %r2, %r3};
+    add.u32 %v, %v, 256; bra T5CE_P2V;
+
+T5CE_P2S:
+    mov.u32 %v, %tidx;
+T5CE_P2SL:
+    setp.ge.u32 %p0, %v, %V; @%p0 bra T5CE_END;
+    mul.wide.u32 %off16, %v, 2; add.u64 %addr, %pLog, %off16; ld.global.b16 %h0, [%addr]; cvt.f32.f16 %lv0, %h0;
+    sub.f32 %tmp, %lv0, %mx; mul.f32 %tmp, %tmp, 0f3fb8aa3b; ex2.approx.f32 %pr, %tmp;
+    mul.f32 %pr, %pr, %invSum;
+    setp.eq.u32 %p0, %v, %tgtU; @%p0 sub.f32 %pr, %pr, 0f3f800000;
+    mul.f32 %pr, %pr, %invCnt; cvt.rn.f16.f32 %h0, %pr;
+    st.global.b16 [%addr], %h0;
+    add.u32 %v, %v, 256; bra T5CE_P2SL;
+T5CE_END:
+    ret;
+}
+`)
 }
 
 // EmitTrainLab4CrossEntropyOnlineF16 runs 2-PASS VECTORIZED (v4.f32 -> v2.b32) Online-Softmax

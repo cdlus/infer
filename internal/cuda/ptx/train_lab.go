@@ -1190,7 +1190,7 @@ T3AW_END:
 `)
 }
 
-// EmitTrainLabCastF32ToF16 emits a fast 128-bit v4.f32 -> v2.b32 FP32-to-FP16 cast kernel.
+// EmitTrainLabCastF32ToF16 emits a fast 128-bit 2x v4.f32 -> v4.b32 FP32-to-FP16 cast kernel (8 elems/thread).
 func EmitTrainLabCastF32ToF16(b *strings.Builder, name string) {
 	fmt.Fprintf(b, `
 .visible .entry %s(
@@ -1199,31 +1199,34 @@ func EmitTrainLabCastF32ToF16(b *strings.Builder, name string) {
     .param .u32 p_N
 ) {
     .reg .u64 %%pS, %%pD, %%off, %%off16, %%addr;
-    .reg .u32 %%N, %%i, %%i4, %%u0, %%u1, %%tidx;
-    .reg .f32 %%f<4>;
-    .reg .b16 %%h<4>;
-    .reg .b32 %%pk0, %%pk1;
+    .reg .u32 %%N, %%i, %%i8, %%u0, %%u1, %%tidx;
+    .reg .f32 %%f<8>;
+    .reg .b16 %%h<8>;
+    .reg .b32 %%pk<4>;
     .reg .pred %%p0;
 
     ld.param.u64 %%pS, [p_src]; ld.param.u64 %%pD, [p_dst]; ld.param.u32 %%N, [p_N];
     mov.u32 %%u0, %%ctaid.x; mov.u32 %%u1, %%ntid.x; mov.u32 %%tidx, %%tid.x;
     mad.lo.u32 %%i, %%u0, %%u1, %%tidx;
-    shl.b32 %%i4, %%i, 2;
-    setp.ge.u32 %%p0, %%i4, %%N; @%%p0 bra T3C_END;
-    add.u32 %%u0, %%i4, 4; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T3C_TAIL;
-    mul.wide.u32 %%off, %%i4, 4; add.u64 %%addr, %%pS, %%off;
+    shl.b32 %%i8, %%i, 3;
+    setp.ge.u32 %%p0, %%i8, %%N; @%%p0 bra T3C_END;
+    add.u32 %%u0, %%i8, 8; setp.gt.u32 %%p0, %%u0, %%N; @%%p0 bra T3C_TAIL;
+    mul.wide.u32 %%off, %%i8, 4; add.u64 %%addr, %%pS, %%off;
     ld.global.nc.v4.f32 {%%f0, %%f1, %%f2, %%f3}, [%%addr];
+    ld.global.nc.v4.f32 {%%f4, %%f5, %%f6, %%f7}, [%%addr + 16];
     cvt.rn.f16.f32 %%h0, %%f0; cvt.rn.f16.f32 %%h1, %%f1; mov.b32 %%pk0, {%%h0, %%h1};
     cvt.rn.f16.f32 %%h2, %%f2; cvt.rn.f16.f32 %%h3, %%f3; mov.b32 %%pk1, {%%h2, %%h3};
-    mul.wide.u32 %%off16, %%i4, 2; add.u64 %%addr, %%pD, %%off16;
-    st.global.v2.b32 [%%addr], {%%pk0, %%pk1};
+    cvt.rn.f16.f32 %%h4, %%f4; cvt.rn.f16.f32 %%h5, %%f5; mov.b32 %%pk2, {%%h4, %%h5};
+    cvt.rn.f16.f32 %%h6, %%f6; cvt.rn.f16.f32 %%h7, %%f7; mov.b32 %%pk3, {%%h6, %%h7};
+    mul.wide.u32 %%off16, %%i8, 2; add.u64 %%addr, %%pD, %%off16;
+    st.global.v4.b32 [%%addr], {%%pk0, %%pk1, %%pk2, %%pk3};
     bra T3C_END;
 T3C_TAIL:
-    setp.ge.u32 %%p0, %%i4, %%N; @%%p0 bra T3C_END;
-    mul.wide.u32 %%off, %%i4, 4; add.u64 %%addr, %%pS, %%off; ld.global.nc.f32 %%f0, [%%addr];
+    setp.ge.u32 %%p0, %%i8, %%N; @%%p0 bra T3C_END;
+    mul.wide.u32 %%off, %%i8, 4; add.u64 %%addr, %%pS, %%off; ld.global.nc.f32 %%f0, [%%addr];
     cvt.rn.f16.f32 %%h0, %%f0;
-    mul.wide.u32 %%off16, %%i4, 2; add.u64 %%addr, %%pD, %%off16; st.global.b16 [%%addr], %%h0;
-    add.u32 %%i4, %%i4, 1; bra T3C_TAIL;
+    mul.wide.u32 %%off16, %%i8, 2; add.u64 %%addr, %%pD, %%off16; st.global.b16 [%%addr], %%h0;
+    add.u32 %%i8, %%i8, 1; bra T3C_TAIL;
 T3C_END:
     ret;
 }

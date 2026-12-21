@@ -46,6 +46,7 @@ var AllTrainKernelNames = []string{
 	"train_embed_bwd_f16",
 	"train_add_rmsnorm_fwd_f16",
 	"train_add_rmsnorm_f16io",
+	"train_rmsnorm_apply_f16io",
 	"train_rmsnorm_bwd_f16io",
 	"train_swiglu_fwd_f16",
 	"train_swiglu_bwd_f16",
@@ -54,6 +55,7 @@ var AllTrainKernelNames = []string{
 	"train_rope_f32_to_f16",
 	"train_rope_f16io",
 	"train_ce_fwd_bwd_f16",
+	"train_ce_fwd_bwd_f16_inplace",
 	"train_adamw_v4_fp16",
 	"train_adamw_v4_fp16_ptr",
 }
@@ -112,6 +114,7 @@ func BuildTrainModule(targetSM int) string {
 	EmitTrainLab4EmbedF16Kernels(&b, "train_embed_fwd_f16", "train_embed_bwd_f16")
 	EmitTrainLab3AddRMSNormFwdF16(&b, "train_add_rmsnorm_fwd_f16")
 	EmitTrainLab4AddRMSNormF16IO(&b, "train_add_rmsnorm_f16io")
+	EmitTrainLab4RMSNormApplyF16IO(&b, "train_rmsnorm_apply_f16io")
 	EmitTrainLab4RMSNormBwdF16IO(&b, "train_rmsnorm_bwd_f16io")
 	EmitTrainLab3SwiGLUFwdF16(&b, "train_swiglu_fwd_f16")
 	EmitTrainLab3SwiGLUBwdF16(&b, "train_swiglu_bwd_f16")
@@ -120,6 +123,7 @@ func BuildTrainModule(targetSM int) string {
 	EmitTrainLab4RoPEF32ToF16(&b, "train_rope_f32_to_f16")
 	EmitTrainLab4RoPEF16IO(&b, "train_rope_f16io")
 	EmitTrainLab4CrossEntropyOnlineF16(&b, "train_ce_fwd_bwd_f16")
+	EmitTrainLab4CrossEntropyOnlineF16InPlace(&b, "train_ce_fwd_bwd_f16_inplace")
 	EmitTrainLabAdamWV4FP16(&b, "train_adamw_v4_fp16")
 	EmitTrainLab4AdamWV4FP16Ptr(&b, "train_adamw_v4_fp16_ptr")
 	return b.String()
