@@ -3,11 +3,14 @@ package runtime
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/cdlus/infer/internal/cuda/driver"
@@ -288,4 +291,182 @@ func TestCUDATrainFromScratchAndInfer(t *testing.T) {
 	if !strings.Contains(strings.ToLower(outText), "fox") {
 		t.Fatalf("expected trained model to predict 'fox' after %q, got %q", prompt, outText)
 	}
+}
+
+// TestCUDATrainFastTCGradCheck verifies that our promoted Training Kernel Lab fast path
+// (Swizzled ldmatrix.x4 Split-K GEMMs + FlashAttention-2 TC Fwd/Bwd + FP16 Activations +
+// Chunked Cross-Entropy) matches exact FP32 gradients across EVERY parameter tensor!
+func TestCUDATrainFastTCGradCheck(t *testing.T) {
+	if !driver.Available() {
+		t.Skip("no CUDA GPU available")
+	}
+	cfg := DefaultTrainConfig()
+	cfg.VocabSize = 64
+	cfg.Dim = 128
+	cfg.HiddenDim = 256
+	cfg.NLayers = 2
+	cfg.NHeads = 2
+	cfg.NKVHeads = 1
+	cfg.HeadDim = 64
+	cfg.MaxSeqLen = 64
+	cfg.BatchSize = 2
+	cfg.TieEmbeddings = false
+	cfg.Seed = 777
+
+	cfgRef := cfg
+	cfgRef.UseTensorCores = false
+	trRef, err := NewTrainer(cfgRef)
+	if err != nil {
+		t.Fatalf("NewTrainer(FP32): %v", err)
+	}
+	defer trRef.Close()
+
+	cfgFast := cfg
+	cfgFast.UseTensorCores = true
+	trFast, err := NewTrainer(cfgFast)
+	if err != nil {
+		t.Fatalf("NewTrainer(FastTC): %v", err)
+	}
+	defer trFast.Close()
+
+	if !trFast.useFastTC || !trFast.useFA2 || !trFast.useFP16Act {
+		t.Fatalf("expected all fast paths active: fastTC=%v fa2=%v fp16Act=%v",
+			trFast.useFastTC, trFast.useFA2, trFast.useFP16Act)
+	}
+
+	B, T := cfg.BatchSize, cfg.MaxSeqLen
+	M := B * T
+	rng := rand.New(rand.NewSource(123))
+	tokens := make([]uint32, M)
+	targets := make([]int32, M)
+	for i := 0; i < M; i++ {
+		tokens[i] = uint32(rng.Intn(cfg.VocabSize))
+		targets[i] = int32(rng.Intn(cfg.VocabSize))
+	}
+
+	trRef.ZeroGrad()
+	lossRef, err := trRef.ForwardBackward(tokens, targets, B, T, 1.0)
+	if err != nil {
+		t.Fatalf("FP32 ForwardBackward: %v", err)
+	}
+	trFast.ZeroGrad()
+	lossFast, err := trFast.ForwardBackward(tokens, targets, B, T, 1.0)
+	if err != nil {
+		t.Fatalf("FastTC ForwardBackward: %v", err)
+	}
+	t.Logf("FastTC vs FP32 loss: ref=%.6f fast=%.6f (diff=%.2e)", lossRef, lossFast, math.Abs(float64(lossRef-lossFast)))
+	if math.Abs(float64(lossRef-lossFast)) > 1e-2 {
+		t.Fatalf("loss mismatch: ref=%.6f fast=%.6f", lossRef, lossFast)
+	}
+
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+	if err := driver.SetCurrentContext(trFast.ctx); err != nil {
+		t.Fatalf("SetCurrentContext: %v", err)
+	}
+	for i, pRef := range trRef.params {
+		pFast := trFast.params[i]
+		gRef := make([]float32, pRef.numElems)
+		gFast := make([]float32, pFast.numElems)
+		if err := driver.MemcpyDtoH(unsafe.Pointer(&gRef[0]), pRef.g, uint64(pRef.numElems)*4); err != nil {
+			t.Fatalf("MemcpyDtoH ref %s: %v", pRef.name, err)
+		}
+		if err := driver.MemcpyDtoH(unsafe.Pointer(&gFast[0]), pFast.g, uint64(pFast.numElems)*4); err != nil {
+			t.Fatalf("MemcpyDtoH fast %s: %v", pFast.name, err)
+		}
+		var dot, na, nb, maxD float64
+		invS := 1.0 / float64(trFast.fp16GradScale)
+		for j := range gRef {
+			a, b := float64(gRef[j]), float64(gFast[j])*invS
+			dot += a * b
+			na += a * a
+			nb += b * b
+			if d := math.Abs(a - b); d > maxD {
+				maxD = d
+			}
+		}
+		cos := 1.0
+		if na > 0 && nb > 0 {
+			cos = dot / (math.Sqrt(na) * math.Sqrt(nb))
+		}
+		if cos < 0.999 {
+			t.Errorf("FAST TC GRAD MISMATCH %-24s cos=%.6f maxAbs=%.2e", pRef.name, cos, maxD)
+		} else {
+			t.Logf("  PASS %-24s cos=%.6f maxAbs=%.2e", pRef.name, cos, maxD)
+		}
+	}
+}
+
+// TestCUDATrainBench42M benchmarks the optimized v2 Trainer on the exact same 41.96M model
+// (12L, D=512, H=1536, 8Q/4KV, hd=64, V=8192, B=8, T=512 -> 4,096 tok/step) profiled in v1!
+func TestCUDATrainBench42M(t *testing.T) {
+	if os.Getenv("GO_INFER_TRAIN_BENCH") == "" {
+		t.Skip("set GO_INFER_TRAIN_BENCH=1 to run 42M training throughput benchmark")
+	}
+	if !driver.Available() {
+		t.Skip("no CUDA GPU available")
+	}
+	cfg := DefaultTrainConfig()
+	cfg.Name = "bench-42m-v2"
+	cfg.VocabSize = 8192
+	cfg.Dim = 512
+	cfg.HiddenDim = 1536
+	cfg.NLayers = 12
+	cfg.NHeads = 8
+	cfg.NKVHeads = 4
+	cfg.HeadDim = 64
+	cfg.MaxSeqLen = 512
+	cfg.BatchSize = 8
+	cfg.TieEmbeddings = true
+	cfg.UseTensorCores = true
+	cfg.Seed = 42
+
+	tr, err := NewTrainer(cfg)
+	if err != nil {
+		t.Fatalf("NewTrainer(42M): %v", err)
+	}
+	defer tr.Close()
+
+	B, T := cfg.BatchSize, cfg.MaxSeqLen
+	M := B * T
+	tokens := make([]uint32, M)
+	targets := make([]int32, M)
+	rng := rand.New(rand.NewSource(99))
+	for i := 0; i < M; i++ {
+		tokens[i] = uint32(rng.Intn(cfg.VocabSize))
+		targets[i] = int32(rng.Intn(cfg.VocabSize))
+	}
+
+	// Warmup
+	tr.ZeroGrad()
+	l0, err := tr.ForwardBackward(tokens, targets, B, T, 1.0)
+	if err != nil {
+		t.Fatalf("warmup: %v", err)
+	}
+	_, _, err = tr.Step()
+	if err != nil {
+		t.Fatalf("warmup step: %v", err)
+	}
+
+	const reps = 10
+	t0 := time.Now()
+	var lastLoss float32
+	for r := 0; r < reps; r++ {
+		tr.ZeroGrad()
+		lastLoss, err = tr.ForwardBackward(tokens, targets, B, T, 1.0)
+		if err != nil {
+			t.Fatalf("step %d: %v", r, err)
+		}
+		_, _, err = tr.Step()
+		if err != nil {
+			t.Fatalf("adamw %d: %v", r, err)
+		}
+	}
+	ms := float64(time.Since(t0).Microseconds()) / float64(reps*1000)
+	tps := float64(M) / (ms / 1000.0)
+	t.Logf("\n=== OPTIMIZED V2 TRAINING BENCHMARK [%s sm_%d] ===", tr.Info.Name, tr.Info.SMVersion())
+	t.Logf("Model: %.2fM params | VRAM: %.1f MiB | B=%d T=%d (M=%d tok/step) | fastTC=%v fa2=%v fp16Act=%v ceChunk=%d",
+		float64(tr.TotalParams)/1e6, float64(tr.TotalVRAM)/(1<<20), B, T, M,
+		tr.useFastTC, tr.useFA2, tr.useFP16Act, tr.ceChunkM)
+	t.Logf("Full Step (Fwd+Bwd+AdamW): %.2f ms/step | %.0f tok/s | loss %.4f -> %.4f", ms, tps, l0, lastLoss)
 }

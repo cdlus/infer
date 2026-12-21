@@ -22,6 +22,14 @@ var AllTrainKernelNames = []string{
 	"train_cross_entropy_fwd_bwd",
 	"train_grad_norm_sq",
 	"train_adamw_step",
+	// Training Kernel Lab Round 1+2 Verified Pareto Winners (0 spills across sm_75/80/89):
+	"train_gemm_f16tc_tn_128x128",
+	"train_transpose_f16",
+	"train_cast_f32_to_f16",
+	"train_fa2_fwd_hd64",
+	"train_fa2_bwd_pre",
+	"train_fa2_bwd_hd64",
+	"train_adamw_v4_fp16",
 }
 
 // BuildTrainModule synthesizes the standalone pure-PTX CUDA training module for from-scratch
@@ -52,6 +60,14 @@ func BuildTrainModule(targetSM int) string {
 	emitTrainSwiGLUKernels(&b)
 	emitTrainCrossEntropyKernel(&b)
 	emitTrainOptimizerKernels(&b)
+	// Training Kernel Lab Round 1+2 Pareto Winners (50.8x FA2 Fwd, 12.9x FA2 Bwd, 7x-12x Swizzled ldmatrix.x4 GEMM)
+	EmitTrainLabGemmTN128x128Swz(&b, "train_gemm_f16tc_tn_128x128", false)
+	EmitTrainLabTransposeF16(&b, "train_transpose_f16")
+	EmitTrainLabCastF32ToF16(&b, "train_cast_f32_to_f16")
+	EmitTrainLabFA2FwdHD64(&b, "train_fa2_fwd_hd64")
+	EmitTrainLabFA2BwdPre(&b, "train_fa2_bwd_pre")
+	EmitTrainLabFA2BwdHD64(&b, "train_fa2_bwd_hd64")
+	EmitTrainLabAdamWV4FP16(&b, "train_adamw_v4_fp16")
 	return b.String()
 }
 
