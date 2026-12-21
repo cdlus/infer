@@ -323,6 +323,7 @@ func TestCUDATrainFastTCGradCheck(t *testing.T) {
 
 	cfgFast := cfg
 	cfgFast.UseTensorCores = true
+	cfgFast.UseINT8TC = false
 	trFast, err := NewTrainer(cfgFast)
 	if err != nil {
 		t.Fatalf("NewTrainer(FastTC): %v", err)

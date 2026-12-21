@@ -35,12 +35,14 @@ func runTrainCommand(args []string) {
 	wd := fs.Float64("wd", 0.1, "AdamW decoupled weight decay (2D weights only)")
 	gradClip := fs.Float64("grad-clip", 1.0, "Global L2 gradient norm clipping threshold")
 	tieEmb := fs.Bool("tie-emb", true, "Tie token_embd.weight and output.weight")
-	optimizer := fs.String("optimizer", cudaruntime.TrainOptAdamW, "Optimizer: adamw, adamw8bit (COAT), adam-mini, muon (Polar Express), or muon8bit (Super-Muon 8-bit)")
+	optimizer := fs.String("optimizer", cudaruntime.TrainOptMuon8Bit, "Optimizer: muon8bit (default fastest time-to-loss), muon, adamw8bit, adam-mini, or adamw")
 	muonLR := fs.Float64("muon-lr", 0, "Optional peak LR override for Muon 2D matrices (0 = same as -lr via Moonlight RMS scaling)")
 	muonSteps := fs.Int("muon-steps", 3, "Polar Express / NS iterations for Muon (3 = PE-3 default, 4 = PE-4, 5 = NS-5)")
 	useTC := fs.Bool("tc", true, "Use FP16 Tensor Core GEMMs with FP32 master weights & accumulation")
-	useINT8TC := fs.Bool("int8-tc", false, "Use Jetfire/SwitchBack 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX")
-	masterlessFP16 := fs.Bool("masterless-fp16", false, "With adamw8bit/muon/muon8bit: drop FP32 master weights on 2D layers via Philox SR-FP16")
+	useINT8TC := fs.Bool("int8-tc", true, "Use Jetfire/SwitchBack 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX (auto-falls back to FP16 when ineligible)")
+	masterlessFP16 := fs.Bool("masterless-fp16", false, "Ultra-low VRAM: drop FP32 master weights on 2D layers via Philox SR-FP16")
+	autoVRAM := fs.Bool("auto-vram", true, "Automatically step down to a lower-VRAM preset (with notice) if estimated VRAM exceeds free GPU memory")
+	vramBudgetMB := fs.Int("vram-budget-mb", 0, "Optional explicit VRAM budget in MiB for -auto-vram (0 = auto-detect live free GPU VRAM)")
 	exportF16 := fs.Bool("export-f16", true, "Export 2D weights as FP16 in GGUF (1D norms always F32; false = F32 weights)")
 	logEvery := fs.Int("log-every", 10, "Log training loss/speed every N steps")
 	saveEvery := fs.Int("save-every", 0, "Optional periodic GGUF checkpoint save interval (0 = save only at end)")
@@ -116,6 +118,10 @@ func runTrainCommand(args []string) {
 	cfg.UseTensorCores = *useTC
 	cfg.UseINT8TC = *useINT8TC
 	cfg.MasterlessFP16 = *masterlessFP16
+	cfg.DisableAutoVRAM = !*autoVRAM
+	if *vramBudgetMB > 0 {
+		cfg.VRAMBudgetBytes = uint64(*vramBudgetMB) << 20
+	}
 	cfg.Seed = *seed
 	cfg.DeviceIndex = *deviceIdx
 
@@ -126,11 +132,14 @@ func runTrainCommand(args []string) {
 	}
 	defer tr.Close()
 
+	if tr.VRAMAutoNote != "" {
+		fmt.Fprintf(os.Stderr, "[train] %s\n", tr.VRAMAutoNote)
+	}
 	fmt.Printf("[train] GPU: %s (sm_%d) | Model: %s arch=%s params=%.2fM | VRAM=%.1f MiB | opt=%s TC=%v INT8=%v SR16=%v | B=%d T=%d accum=%d\n",
-		tr.Info.Name, tr.Info.SMVersion(), cfg.Name, cfg.Arch,
+		tr.Info.Name, tr.Info.SMVersion(), tr.Cfg.Name, tr.Cfg.Arch,
 		float64(tr.TotalParams)/1e6, float64(tr.TotalVRAM)/(1<<20),
-		cfg.Optimizer, cfg.UseTensorCores, cfg.UseINT8TC, cfg.MasterlessFP16,
-		cfg.BatchSize, cfg.MaxSeqLen, cfg.GradAccumSteps)
+		tr.Cfg.Optimizer, tr.Cfg.UseTensorCores, tr.Cfg.UseINT8TC, tr.Cfg.MasterlessFP16,
+		tr.Cfg.BatchSize, tr.Cfg.MaxSeqLen, tr.Cfg.GradAccumSteps)
 
 	err = tr.TrainOnTokenStream(tokenIDs, func(s cudaruntime.TrainStepStats) {
 		if *logEvery > 0 && (s.Step == 1 || s.Step%*logEvery == 0 || s.Step == cfg.MaxSteps) {

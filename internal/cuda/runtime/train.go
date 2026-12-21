@@ -114,53 +114,60 @@ type TrainConfig struct {
 	TieEmbeddings bool // Share token_embd.weight and output.weight (default true)
 
 	// Optimization
-	Optimizer      string  // "adamw" (default), "adamw8bit" (COAT), "adam-mini", "muon", or "muon8bit" (Super-Muon)
-	LR             float32
-	MinLR          float32
-	MuonLR         float32 // Optional override peak LR for Muon 2D matrices (0 = same as LR via Moonlight RMS scaling)
-	MuonSteps      int     // Polar Express / NS iterations for Muon (default 3 = Polar Express PE-3; supports 3, 4, 5)
-	WarmupSteps    int
-	MaxSteps       int
-	GradAccumSteps int
-	WeightDecay    float32
-	Beta1          float32
-	Beta2          float32
-	AdamEps        float32
-	GradClip       float32
-	UseTensorCores bool // Use mixed-precision FP16 Tensor Core GEMMs + FlashAttention-2 TC
-	UseINT8TC      bool // Jetfire/SwitchBack: 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX (dW in FP16 TC)
-	MasterlessFP16 bool // With Optimizer="adamw8bit": drop FP32 master weights on 2D hidden layers using Philox SR-FP16
-	DeviceIndex    int
-	Seed           uint64
+	Optimizer       string  // "muon8bit" (default, fastest time-to-loss), "muon", "adamw8bit", "adam-mini", or "adamw"
+	LR              float32
+	MinLR           float32
+	MuonLR          float32 // Optional override peak LR for Muon 2D matrices (0 = same as LR via Moonlight RMS scaling)
+	MuonSteps       int     // Polar Express / NS iterations for Muon (default 3 = Polar Express PE-3; supports 3, 4, 5)
+	WarmupSteps     int
+	MaxSteps        int
+	GradAccumSteps  int
+	WeightDecay     float32
+	Beta1           float32
+	Beta2           float32
+	AdamEps         float32
+	GradClip        float32
+	UseTensorCores  bool   // Use mixed-precision FP16 Tensor Core GEMMs + FlashAttention-2 TC (default true)
+	UseINT8TC       bool   // Jetfire/SwitchBack: 130-TOPS INT8 Tensor Core GEMMs for Fwd & Bwd dX (default true when eligible)
+	MasterlessFP16  bool   // Drop FP32 master weights on 2D hidden layers via Philox SR-FP16 (ultra-low VRAM)
+	DisableAutoVRAM bool   // Disable automatic transparent step-down to lower-VRAM preset when GPU VRAM is tight
+	VRAMBudgetBytes uint64 // Optional explicit VRAM budget in bytes (0 = auto-detect live free GPU VRAM with headroom)
+	DeviceIndex     int
+	Seed            uint64
 }
 
-// DefaultTrainConfig returns sensible defaults for from-scratch pretraining.
+// DefaultTrainConfig returns speed-first defaults for from-scratch pretraining
+// (Super-Muon PE-3 8-bit + Jetfire INT8 TC, with transparent auto-VRAM fallback enabled).
 func DefaultTrainConfig() TrainConfig {
 	return TrainConfig{
-		Name:           "infer-scratch",
-		Arch:           "llama",
-		Dim:            256,
-		NLayers:        6,
-		NHeads:         4,
-		NKVHeads:       2,
-		MaxSeqLen:      256,
-		BatchSize:      8,
-		RMSNormEps:     1e-5,
-		RopeFreqBase:   10000.0,
-		TieEmbeddings:  true,
-		Optimizer:      TrainOptAdamW,
-		LR:             1e-3,
-		MinLR:          1e-4,
-		WarmupSteps:    20,
-		MaxSteps:       500,
-		GradAccumSteps: 1,
-		WeightDecay:    0.1,
-		Beta1:          0.9,
-		Beta2:          0.95,
-		AdamEps:        1e-8,
-		GradClip:       1.0,
-		UseTensorCores: true,
-		Seed:           42,
+		Name:            "infer-scratch",
+		Arch:            "llama",
+		Dim:             256,
+		NLayers:         6,
+		NHeads:          4,
+		NKVHeads:        2,
+		MaxSeqLen:       256,
+		BatchSize:       8,
+		RMSNormEps:      1e-5,
+		RopeFreqBase:    10000.0,
+		TieEmbeddings:   true,
+		Optimizer:       TrainOptMuon8Bit,
+		MuonSteps:       3,
+		LR:              1e-3,
+		MinLR:           1e-4,
+		WarmupSteps:     20,
+		MaxSteps:        500,
+		GradAccumSteps:  1,
+		WeightDecay:     0.1,
+		Beta1:           0.9,
+		Beta2:           0.95,
+		AdamEps:         1e-8,
+		GradClip:        1.0,
+		UseTensorCores:  true,
+		UseINT8TC:       true,
+		MasterlessFP16:  false,
+		DisableAutoVRAM: false,
+		Seed:            42,
 	}
 }
 
@@ -233,7 +240,7 @@ func (c *TrainConfig) normalize() error {
 		c.GradClip = 1.0
 	}
 	if c.Optimizer == "" {
-		c.Optimizer = TrainOptAdamW
+		c.Optimizer = TrainOptMuon8Bit
 	}
 	switch c.Optimizer {
 	case TrainOptAdamW, TrainOptAdamW8Bit, TrainOptAdamMini, TrainOptMuon, TrainOptMuon8Bit:
@@ -317,10 +324,12 @@ type trainLayerAct struct {
 // dependencies, exact autodiff, CUTLASS-grade swizzled ldmatrix.x4 Split-K FP16 Tensor Core GEMMs,
 // Hardware TC FlashAttention-2 Fwd/Bwd, Chunked Cross-Entropy, AdamW, and direct GGUF v3 export.
 type Trainer struct {
-	Cfg         TrainConfig
-	Info        driver.DeviceInfo
-	TotalParams int64
-	TotalVRAM   uint64
+	Cfg              TrainConfig
+	Info             driver.DeviceInfo
+	TotalParams      int64
+	TotalVRAM        uint64
+	VRAMAutoSwitched bool   // true if NewTrainer stepped down to a lower-VRAM preset to fit GPU memory
+	VRAMAutoNote     string // transparent human-readable summary whenever auto-VRAM fallback triggered
 
 	ctx    driver.Context
 	stream driver.Stream
@@ -491,6 +500,243 @@ type Trainer struct {
 	step   int
 }
 
+func computeTrainFastFlags(cfg TrainConfig) (maxM, ceChunk, qDim, kvDim int, fp16ActOK, lmFast16OK, fp16FullOK, int8TCOK, masterlessOK bool) {
+	maxM = cfg.BatchSize * cfg.MaxSeqLen
+	ceChunk = maxM
+	maxCEByMem := 16777216 / cfg.VocabSize
+	if maxCEByMem < 128 {
+		maxCEByMem = 128
+	}
+	if maxCEByMem > 2048 {
+		maxCEByMem = 2048
+	}
+	if ceChunk > maxCEByMem {
+		ceChunk = maxCEByMem
+	}
+	if ceChunk >= 32 && ceChunk%32 != 0 {
+		ceChunk = (ceChunk / 32) * 32
+	}
+	qDim = cfg.NHeads * cfg.HeadDim
+	kvDim = cfg.NKVHeads * cfg.HeadDim
+	fp16ActOK = cfg.UseTensorCores && maxM >= 32 && maxM%32 == 0 &&
+		cfg.Dim >= 32 && cfg.Dim%32 == 0 &&
+		cfg.HiddenDim >= 32 && cfg.HiddenDim%32 == 0 &&
+		qDim >= 32 && qDim%32 == 0 &&
+		kvDim >= 32 && kvDim%32 == 0
+	lmFast16OK = fp16ActOK && cfg.VocabSize >= 32 && cfg.VocabSize%32 == 0 && ceChunk >= 32 && ceChunk%32 == 0
+	fp16FullOK = fp16ActOK && lmFast16OK && cfg.UseTensorCores && cfg.HeadDim == 64
+	int8TCOK = cfg.UseINT8TC && fp16FullOK && maxM >= 128 &&
+		cfg.Dim%64 == 0 && cfg.HiddenDim%64 == 0 && qDim%64 == 0 && kvDim%64 == 0
+	masterlessOK = cfg.MasterlessFP16 && fp16FullOK &&
+		(cfg.Optimizer == TrainOptAdamW8Bit || cfg.Optimizer == TrainOptMuon || cfg.Optimizer == TrainOptMuon8Bit) &&
+		!int8TCOK
+	return
+}
+
+func trainPresetLabel(cfg TrainConfig) string {
+	s := cfg.Optimizer
+	if cfg.MasterlessFP16 {
+		s += "+masterless-fp16"
+	} else if cfg.UseINT8TC {
+		s += "+int8-tc"
+	}
+	return s
+}
+
+// EstimateTrainVRAM returns the exact pre-allocation device VRAM estimate (in bytes)
+// for cfg (weights + grads + optimizer + activations + scratch pool + RoPE tables).
+func EstimateTrainVRAM(cfg TrainConfig) uint64 {
+	if err := cfg.normalize(); err != nil {
+		return 0
+	}
+	align256 := func(b uint64) uint64 { return (b + 255) &^ 255 }
+	M, ceChunk, qDim, kvDim, fp16ActOK, lmFast16OK, fp16FullOK, int8TCOK, masterlessOK := computeTrainFastFlags(cfg)
+	D, H, V := cfg.Dim, cfg.HiddenDim, cfg.VocabSize
+
+	type pDesc struct {
+		n          int
+		rows, cols int
+		isHidden2D bool
+		isFFNDown  bool
+		is2D       bool
+	}
+	descs := make([]pDesc, 0, 3+cfg.NLayers*9)
+	descs = append(descs, pDesc{n: V * D, rows: V, cols: D, is2D: true})
+	for l := 0; l < cfg.NLayers; l++ {
+		descs = append(descs,
+			pDesc{n: D, rows: 1, cols: D},
+			pDesc{n: qDim * D, rows: qDim, cols: D, isHidden2D: true, is2D: true},
+			pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
+			pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
+			pDesc{n: D * qDim, rows: D, cols: qDim, isHidden2D: true, is2D: true},
+			pDesc{n: D, rows: 1, cols: D},
+			pDesc{n: H * D, rows: H, cols: D, isHidden2D: true, is2D: true},
+			pDesc{n: H * D, rows: H, cols: D, isHidden2D: true, is2D: true},
+			pDesc{n: D * H, rows: D, cols: H, isHidden2D: true, isFFNDown: true, is2D: true},
+		)
+	}
+	descs = append(descs, pDesc{n: D, rows: 1, cols: D})
+	if !cfg.TieEmbeddings {
+		descs = append(descs, pDesc{n: V * D, rows: V, cols: D, is2D: true})
+	}
+
+	var wBytes, gBytes, optBytes uint64
+	for _, p := range descs {
+		nb4 := align256(uint64(p.n) * 4)
+		gBytes += nb4
+		if masterlessOK && p.isHidden2D {
+			wBytes += align256(uint64(p.n) * 2)
+		} else {
+			wBytes += nb4
+			if int8TCOK && p.isHidden2D {
+				wBytes += align256(uint64(p.n))
+				wBytes += align256(uint64(p.rows) * 4)
+			} else if cfg.UseTensorCores && p.is2D && !(fp16FullOK && (!p.isHidden2D || p.isFFNDown)) {
+				wBytes += align256(uint64(p.n) * 2)
+			}
+		}
+		switch cfg.Optimizer {
+		case TrainOptAdamW8Bit:
+			nGrp := (p.n + 127) / 128
+			optBytes += align256(uint64(p.n)) * 2
+			optBytes += align256(uint64(nGrp)*4) * 2
+		case TrainOptAdamMini:
+			optBytes += nb4
+			if p.isHidden2D {
+				optBytes += align256(uint64(p.rows) * 4)
+			} else {
+				optBytes += nb4
+			}
+		case TrainOptMuon:
+			optBytes += nb4
+			if !(p.isHidden2D && fp16FullOK) {
+				optBytes += nb4
+			}
+		case TrainOptMuon8Bit:
+			nGrp := (p.n + 127) / 128
+			if p.isHidden2D && fp16FullOK {
+				optBytes += align256(uint64(p.n))
+				optBytes += align256(uint64(nGrp) * 4)
+			} else {
+				optBytes += align256(uint64(p.n)) * 2
+				optBytes += align256(uint64(nGrp)*4) * 2
+			}
+		default:
+			optBytes += nb4 * 2
+		}
+	}
+
+	ropeBytes := uint64(cfg.MaxSeqLen*(cfg.HeadDim/2)*4) * 2
+	if fp16FullOK {
+		var actBytes uint64
+		actBytes += align256(uint64(M)*4) * 4 // tokens, targets, loss, invFin
+		actBytes += align256(4) + align256(16)*2
+		actBytes += align256(uint64(M*D)*2) * 4 // xLast16, xFinNorm16, dX16, dXNorm16
+		actBytes += align256(uint64(M*cfg.NHeads) * 4)
+		perLayer := align256(uint64(M*D)*2)*2 +
+			align256(uint64(M)*4)*2 +
+			align256(uint64(M*qDim)*2)*2 +
+			align256(uint64(M*kvDim)*2)*2 +
+			align256(uint64(M*cfg.NHeads)*4) +
+			align256(uint64(M*H)*2)*2
+		actBytes += perLayer * uint64(cfg.NLayers)
+
+		szNorm := align256(uint64(M*D) * 2)
+		szMH16 := align256(uint64(M*H) * 2)
+		szSlot0 := max(szMH16, szNorm)
+		phaseCE := align256(uint64(ceChunk*V)*2) + align256(uint64(V*D)*2)
+		phaseFFN := szSlot0 + szMH16*2 + align256(uint64(max(H*D, max(qDim*D, kvDim*D)))*2)
+		phaseAttn := szNorm + align256(uint64(M*qDim)*4) + align256(uint64(M*kvDim)*4)*2 +
+			align256(uint64(M*qDim)*2) + align256(uint64(max(M*qDim, M*kvDim))*2)
+		poolBytes := max(phaseCE, max(phaseFFN, phaseAttn))
+		if int8TCOK {
+			int8Base := max(phaseFFN, phaseAttn)
+			phaseINT8 := int8Base + align256(uint64(M*max(D, max(H, qDim)))) + align256(uint64(M)*4) +
+				align256(uint64(max(H*D, max(qDim*D, kvDim*D)))) + align256(uint64(max(D, max(H, qDim)))*4)
+			poolBytes = max(poolBytes, phaseINT8)
+		}
+		if cfg.Optimizer == TrainOptMuon || cfg.Optimizer == TrainOptMuon8Bit {
+			maxMat := max(H*D, max(qDim*D, kvDim*D))
+			maxR := min(H, max(D, max(qDim, kvDim)))
+			phaseMuon := align256(uint64(maxMat)*4) + align256(uint64(maxMat)*2)*3 + align256(uint64(maxR*maxR)*2)*3
+			poolBytes = max(poolBytes, phaseMuon)
+		}
+		return wBytes + gBytes + optBytes + ropeBytes + actBytes + poolBytes
+	}
+
+	// Legacy non-FP16Full estimate
+	var actBytes uint64
+	actBytes += uint64(M)*4*4 + uint64(M*D)*4*4 + uint64(ceChunk*V)*4 +
+		uint64(M*qDim)*4*2 + uint64(M*kvDim)*4*2 + uint64(M*H)*4*3
+	if lmFast16OK {
+		actBytes -= uint64(M*D) * 2
+	}
+	perLayer := uint64(M*D)*4*2 + uint64(M)*4*2 + uint64(M*cfg.NHeads)*4 + uint64(M*H)*4*2
+	if fp16ActOK {
+		perLayer += uint64(M*D)*2*2 + uint64(M*qDim)*2 + uint64(M*H)*2
+	} else {
+		perLayer += uint64(M*D)*4*2 + uint64(M*qDim)*4 + uint64(M*H)*4
+	}
+	if cfg.UseTensorCores && cfg.HeadDim == 64 {
+		perLayer += uint64(M*qDim)*2 + uint64(M*kvDim)*2*2
+	} else {
+		perLayer += uint64(M*qDim)*4 + uint64(M*kvDim)*4*2
+	}
+	actBytes += perLayer * uint64(cfg.NLayers)
+	return wBytes + gBytes + optBytes + ropeBytes + actBytes
+}
+
+// applyAutoVRAMFallback deterministically steps down optimizer/weight precision when estimated
+// VRAM exceeds budgetBytes, returning a transparent human-readable note whenever changes are made.
+func applyAutoVRAMFallback(cfg *TrainConfig, freeBytes, budgetBytes uint64) (bool, string) {
+	if cfg.DisableAutoVRAM || budgetBytes == 0 {
+		return false, ""
+	}
+	origEst := EstimateTrainVRAM(*cfg)
+	if origEst <= budgetBytes {
+		return false, ""
+	}
+	origLabel := trainPresetLabel(*cfg)
+	_, _, _, _, _, _, fp16FullOK, _, _ := computeTrainFastFlags(*cfg)
+	est := origEst
+	changed := false
+
+	// Stage 1: Step down FP32 optimizer states -> 8-bit COAT (-75% opt VRAM, preserves speed!)
+	switch cfg.Optimizer {
+	case TrainOptAdamW, TrainOptAdamMini:
+		cfg.Optimizer = TrainOptAdamW8Bit
+		changed = true
+		est = EstimateTrainVRAM(*cfg)
+	case TrainOptMuon:
+		cfg.Optimizer = TrainOptMuon8Bit
+		changed = true
+		est = EstimateTrainVRAM(*cfg)
+	}
+
+	// Stage 2: If still above budget, enable Masterless Philox SR-FP16 weights (-2..4 B/param!)
+	if est > budgetBytes && fp16FullOK && !cfg.MasterlessFP16 {
+		if cfg.Optimizer == TrainOptAdamW8Bit || cfg.Optimizer == TrainOptMuon || cfg.Optimizer == TrainOptMuon8Bit {
+			cfg.MasterlessFP16 = true
+			cfg.UseINT8TC = false
+			changed = true
+			est = EstimateTrainVRAM(*cfg)
+		}
+	}
+
+	mib := func(b uint64) float64 { return float64(b) / (1 << 20) }
+	if !changed {
+		return false, fmt.Sprintf("auto-vram: estimated %.1f MiB exceeds safe GPU budget %.1f MiB (free %.1f MiB) even at lowest-VRAM preset (%s); consider lowering -batch or -seq",
+			mib(origEst), mib(budgetBytes), mib(freeBytes), origLabel)
+	}
+	newLabel := trainPresetLabel(*cfg)
+	if est > budgetBytes {
+		return true, fmt.Sprintf("auto-vram: estimated %.1f MiB exceeded GPU budget %.1f MiB (free %.1f MiB); auto-switched %s -> %s (estimated %.1f MiB; still tight, consider lowering -batch or -seq). Pass -auto-vram=false to disable",
+			mib(origEst), mib(budgetBytes), mib(freeBytes), origLabel, newLabel, mib(est))
+	}
+	return true, fmt.Sprintf("auto-vram: estimated %.1f MiB exceeded GPU budget %.1f MiB (free %.1f MiB); auto-switched %s -> %s (estimated %.1f MiB). Pass -auto-vram=false to disable",
+		mib(origEst), mib(budgetBytes), mib(freeBytes), origLabel, newLabel, mib(est))
+}
+
 // NewTrainer initializes a randomly-initialized Transformer model on CUDA ready for from-scratch training.
 func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 	if err := cfg.normalize(); err != nil {
@@ -517,62 +763,58 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		return nil, fmt.Errorf("cuda/train: StreamCreate: %w", err)
 	}
 
-	maxM := cfg.BatchSize * cfg.MaxSeqLen
-	ceChunk := maxM
-	// Cap FP16 in-place logits buffer at 32 MiB (16M elems -> ceChunk=2048 on V=8192) -> halves LM-Head reloads!
-	maxCEByMem := 16777216 / cfg.VocabSize
-	if maxCEByMem < 128 {
-		maxCEByMem = 128
-	}
-	if maxCEByMem > 2048 {
-		maxCEByMem = 2048
-	}
-	if ceChunk > maxCEByMem {
-		ceChunk = maxCEByMem
-	}
-	// Keep chunk aligned to 32 for fast swizzled LM-Head GEMM when maxM >= 1024
-	if ceChunk >= 32 && ceChunk%32 != 0 {
-		ceChunk = (ceChunk / 32) * 32
+	// Transparent auto-VRAM budget check BEFORE allocating slabs:
+	// Defaults stay speed-first unless the model genuinely won't fit free GPU memory!
+	var vramAutoSwitched bool
+	var vramAutoNote string
+	if !cfg.DisableAutoVRAM {
+		freeBytes := info.TotalVRAM
+		if liveFree, _, merr := driver.MemGetInfo(); merr == nil && liveFree > 0 {
+			freeBytes = liveFree
+		}
+		budget := cfg.VRAMBudgetBytes
+		if budget == 0 && freeBytes > 0 {
+			const minHeadroom = uint64(256) << 20
+			pctBudget := (freeBytes * 88) / 100
+			if freeBytes > minHeadroom {
+				absBudget := freeBytes - minHeadroom
+				if absBudget < pctBudget {
+					budget = absBudget
+				} else {
+					budget = pctBudget
+				}
+			} else {
+				budget = pctBudget
+			}
+		}
+		vramAutoSwitched, vramAutoNote = applyAutoVRAMFallback(&cfg, freeBytes, budget)
 	}
 
-	qDim := cfg.NHeads * cfg.HeadDim
-	kvDim := cfg.NKVHeads * cfg.HeadDim
-	fp16ActOK := cfg.UseTensorCores && maxM >= 32 && maxM%32 == 0 &&
-		cfg.Dim >= 32 && cfg.Dim%32 == 0 &&
-		cfg.HiddenDim >= 32 && cfg.HiddenDim%32 == 0 &&
-		qDim >= 32 && qDim%32 == 0 &&
-		kvDim >= 32 && kvDim%32 == 0
-
-	lmFast16OK := fp16ActOK && cfg.VocabSize >= 32 && cfg.VocabSize%32 == 0 && ceChunk >= 32 && ceChunk%32 == 0
-
-	fp16FullOK := fp16ActOK && lmFast16OK && cfg.UseTensorCores && cfg.HeadDim == 64
-	int8TCOK := cfg.UseINT8TC && fp16FullOK && maxM >= 128 &&
-		cfg.Dim%64 == 0 && cfg.HiddenDim%64 == 0 && qDim%64 == 0 && kvDim%64 == 0
-	masterlessOK := cfg.MasterlessFP16 && fp16FullOK &&
-		(cfg.Optimizer == TrainOptAdamW8Bit || cfg.Optimizer == TrainOptMuon || cfg.Optimizer == TrainOptMuon8Bit) &&
-		!int8TCOK
+	maxM, ceChunk, qDim, kvDim, fp16ActOK, lmFast16OK, fp16FullOK, int8TCOK, masterlessOK := computeTrainFastFlags(cfg)
 
 	gradScaleInit := float32(1.0)
 	if cfg.UseTensorCores {
 		gradScaleInit = 1024.0
 	}
 	tr := &Trainer{
-		Cfg:           cfg,
-		Info:          info,
-		ctx:           ctx,
-		stream:        stream,
-		qDim:          qDim,
-		kvDim:         kvDim,
-		maxM:          maxM,
-		ceChunkM:      ceChunk,
-		useFastTC:     cfg.UseTensorCores,
-		useFA2:        cfg.UseTensorCores && cfg.HeadDim == 64,
-		useFP16Act:    fp16ActOK,
-		useLMFast16:   lmFast16OK,
-		useFP16Full:   fp16FullOK,
-		useINT8TC:     int8TCOK,
-		useMasterless: masterlessOK,
-		fp16GradScale: gradScaleInit,
+		Cfg:              cfg,
+		Info:             info,
+		VRAMAutoSwitched: vramAutoSwitched,
+		VRAMAutoNote:     vramAutoNote,
+		ctx:              ctx,
+		stream:           stream,
+		qDim:             qDim,
+		kvDim:            kvDim,
+		maxM:             maxM,
+		ceChunkM:         ceChunk,
+		useFastTC:        cfg.UseTensorCores,
+		useFA2:           cfg.UseTensorCores && cfg.HeadDim == 64,
+		useFP16Act:       fp16ActOK,
+		useLMFast16:      lmFast16OK,
+		useFP16Full:      fp16FullOK,
+		useINT8TC:        int8TCOK,
+		useMasterless:    masterlessOK,
+		fp16GradScale:    gradScaleInit,
 	}
 	if cfg.Arch == "qwen2" || cfg.Arch == "qwen3" {
 		tr.ropeNeox = 1

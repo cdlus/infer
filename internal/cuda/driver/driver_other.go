@@ -18,6 +18,7 @@ func RetainPrimaryContext(dev Device) (Context, error)                      { re
 func SetCurrentContext(ctx Context) error                                   { return errUnsupported }
 func ReleasePrimaryContext(dev Device)                                      {}
 func CtxSynchronize() error                                                 { return errUnsupported }
+func MemGetInfo() (uint64, uint64, error)                                   { return 0, 0, errUnsupported }
 func MemAlloc(n uint64) (DevicePtr, error)                                  { return 0, errUnsupported }
 func MemFree(ptr DevicePtr)                                                 {}
 func MemAllocHost(n int) (PinnedBuf, error)                                 { return PinnedBuf{}, errUnsupported }

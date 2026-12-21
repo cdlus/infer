@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -35,6 +36,7 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 		cfg.MaxSeqLen = 64
 		cfg.Seed = 777
 		cfg.UseTensorCores = true
+		cfg.UseINT8TC = false
 
 		trCCE, err := NewTrainer(cfg)
 		if err != nil {
@@ -574,4 +576,100 @@ func TestCUDATrainV6ResearchSuite(t *testing.T) {
 			t.Logf("%-20s | %10d | %10.2f | %9.2f | %10.1f | %9.4f", r.name, hitStep, hitSec, avgMs, vramMiB, lastLoss)
 		}
 	})
+
+	// =========================================================================
+	// 6. Live GPU Auto-VRAM Fallback & Estimator Accuracy Verification
+	// =========================================================================
+	t.Run("AutoVRAM_LiveFallback", func(t *testing.T) {
+		cfg := DefaultTrainConfig()
+		cfg.VocabSize = 8192
+		cfg.Dim = 768
+		cfg.HiddenDim = 2048
+		cfg.NLayers = 12
+		cfg.NHeads = 12
+		cfg.NKVHeads = 4
+		cfg.HeadDim = 64
+		cfg.BatchSize = 4
+		cfg.MaxSeqLen = 512
+		// Default is muon8bit+int8-tc (~1,201 MiB); constrain budget to 1,050 MiB -> must transparently switch to muon8bit+masterless-fp16 (~984 MiB)!
+		cfg.VRAMBudgetBytes = 1050 << 20
+
+		tr, err := NewTrainer(cfg)
+		if err != nil {
+			t.Fatalf("NewTrainer(auto-vram): %v", err)
+		}
+		defer tr.Close()
+
+		est := EstimateTrainVRAM(tr.Cfg)
+		errPct := math.Abs(float64(est)-float64(tr.TotalVRAM)) / float64(tr.TotalVRAM) * 100.0
+		t.Logf("[Auto-VRAM Live] switched=%v note=%q | est=%.1f MiB actual=%.1f MiB (err=%.2f%%)",
+			tr.VRAMAutoSwitched, tr.VRAMAutoNote, float64(est)/(1<<20), float64(tr.TotalVRAM)/(1<<20), errPct)
+		if !tr.VRAMAutoSwitched || !tr.Cfg.MasterlessFP16 || tr.Cfg.UseINT8TC {
+			t.Fatalf("expected auto-vram switch to masterless-fp16, got switched=%v opt=%s sr16=%v int8=%v",
+				tr.VRAMAutoSwitched, tr.Cfg.Optimizer, tr.Cfg.MasterlessFP16, tr.Cfg.UseINT8TC)
+		}
+		if tr.TotalVRAM > cfg.VRAMBudgetBytes {
+			t.Fatalf("actual VRAM %.1f MiB exceeded budget %.1f MiB after fallback",
+				float64(tr.TotalVRAM)/(1<<20), float64(cfg.VRAMBudgetBytes)/(1<<20))
+		}
+		if errPct > 2.0 {
+			t.Fatalf("EstimateTrainVRAM error too high: %.2f%% (est=%d actual=%d)", errPct, est, tr.TotalVRAM)
+		}
+		if !strings.Contains(tr.VRAMAutoNote, "auto-switched") {
+			t.Fatalf("expected clear auto-vram note, got %q", tr.VRAMAutoNote)
+		}
+	})
+}
+
+// TestTrainAutoVRAMFallback verifies the deterministic auto-VRAM fallback ladder on CPU (no GPU needed).
+func TestTrainAutoVRAMFallback(t *testing.T) {
+	base := DefaultTrainConfig()
+	base.VocabSize = 8192
+	base.Dim = 768
+	base.HiddenDim = 2048
+	base.NLayers = 12
+	base.NHeads = 12
+	base.NKVHeads = 4
+	base.HeadDim = 64
+	base.BatchSize = 4
+	base.MaxSeqLen = 512
+
+	// 1. Default speed preset (muon8bit + int8-tc) fits comfortably on 15 GiB -> NO switch
+	cfg1 := base
+	sw, note := applyAutoVRAMFallback(&cfg1, 14<<30, 12<<30)
+	if sw || note != "" {
+		t.Fatalf("expected no switch on 12 GiB budget, got sw=%v note=%q", sw, note)
+	}
+	if cfg1.Optimizer != TrainOptMuon8Bit || !cfg1.UseINT8TC || cfg1.MasterlessFP16 {
+		t.Fatalf("default speed preset unexpected: opt=%s int8=%v sr16=%v", cfg1.Optimizer, cfg1.UseINT8TC, cfg1.MasterlessFP16)
+	}
+
+	// 2. Tight 1,050 MiB budget on default muon8bit+int8-tc (~1,201 MiB) -> auto-switches to muon8bit+masterless-fp16 (~984 MiB)
+	cfg2 := base
+	sw, note = applyAutoVRAMFallback(&cfg2, 1200<<20, 1050<<20)
+	if !sw || !cfg2.MasterlessFP16 || cfg2.UseINT8TC || cfg2.Optimizer != TrainOptMuon8Bit {
+		t.Fatalf("expected muon8bit+masterless-fp16, got sw=%v opt=%s int8=%v sr16=%v note=%q",
+			sw, cfg2.Optimizer, cfg2.UseINT8TC, cfg2.MasterlessFP16, note)
+	}
+	if EstimateTrainVRAM(cfg2) > (1050 << 20) {
+		t.Fatalf("expected fallback estimate <= 1050 MiB, got %.1f MiB", float64(EstimateTrainVRAM(cfg2))/(1<<20))
+	}
+
+	// 3. Explicit adamw (~1,774 MiB) on 1,400 MiB budget -> Stage 1 switches adamw -> adamw8bit (~1,311 MiB) WITHOUT masterless!
+	cfg3 := base
+	cfg3.Optimizer = TrainOptAdamW
+	cfg3.UseINT8TC = false
+	sw, note = applyAutoVRAMFallback(&cfg3, 1600<<20, 1400<<20)
+	if !sw || cfg3.Optimizer != TrainOptAdamW8Bit || cfg3.MasterlessFP16 {
+		t.Fatalf("expected stage-1 adamw->adamw8bit, got sw=%v opt=%s sr16=%v note=%q",
+			sw, cfg3.Optimizer, cfg3.MasterlessFP16, note)
+	}
+
+	// 4. DisableAutoVRAM=true must NEVER switch
+	cfg4 := base
+	cfg4.DisableAutoVRAM = true
+	sw, note = applyAutoVRAMFallback(&cfg4, 1000<<20, 900<<20)
+	if sw || note != "" || cfg4.MasterlessFP16 {
+		t.Fatalf("DisableAutoVRAM=true should not switch, got sw=%v note=%q", sw, note)
+	}
 }

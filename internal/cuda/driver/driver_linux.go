@@ -69,6 +69,7 @@ typedef CUresult (*fn_cuCtxSetCurrent)(CUcontext);
 typedef CUresult (*fn_cuCtxSynchronize)(void);
 typedef CUresult (*fn_cuMemAlloc_v2)(CUdeviceptr*, size_t);
 typedef CUresult (*fn_cuMemFree_v2)(CUdeviceptr);
+typedef CUresult (*fn_cuMemGetInfo_v2)(size_t*, size_t*);
 typedef CUresult (*fn_cuMemAllocHost_v2)(void**, size_t);
 typedef CUresult (*fn_cuMemFreeHost)(void*);
 typedef CUresult (*fn_cuMemcpyHtoD_v2)(CUdeviceptr, const void*, size_t);
@@ -115,6 +116,7 @@ static fn_cuCtxSetCurrent          p_cuCtxSetCurrent = NULL;
 static fn_cuCtxSynchronize         p_cuCtxSynchronize = NULL;
 static fn_cuMemAlloc_v2            p_cuMemAlloc = NULL;
 static fn_cuMemFree_v2             p_cuMemFree = NULL;
+static fn_cuMemGetInfo_v2          p_cuMemGetInfo = NULL;
 static fn_cuMemAllocHost_v2        p_cuMemAllocHost = NULL;
 static fn_cuMemFreeHost            p_cuMemFreeHost = NULL;
 static fn_cuMemcpyHtoD_v2          p_cuMemcpyHtoD = NULL;
@@ -178,6 +180,8 @@ static int cuda_load_lib(void) {
     p_cuCtxSynchronize = (fn_cuCtxSynchronize)dlsym(g_lib, "cuCtxSynchronize");
     p_cuMemAlloc = (fn_cuMemAlloc_v2)dlsym(g_lib, "cuMemAlloc_v2");
     p_cuMemFree = (fn_cuMemFree_v2)dlsym(g_lib, "cuMemFree_v2");
+    p_cuMemGetInfo = (fn_cuMemGetInfo_v2)dlsym(g_lib, "cuMemGetInfo_v2");
+    if (!p_cuMemGetInfo) p_cuMemGetInfo = (fn_cuMemGetInfo_v2)dlsym(g_lib, "cuMemGetInfo");
     p_cuMemAllocHost = (fn_cuMemAllocHost_v2)dlsym(g_lib, "cuMemAllocHost_v2");
     p_cuMemFreeHost = (fn_cuMemFreeHost)dlsym(g_lib, "cuMemFreeHost");
     p_cuMemcpyHtoD = (fn_cuMemcpyHtoD_v2)dlsym(g_lib, "cuMemcpyHtoD_v2");
@@ -248,6 +252,10 @@ static CUresult w_cuFuncSetAttribute(uintptr_t fn, int attr, int val) {
     return p_cuFuncSetAttribute((CUfunction)fn, attr, val);
 }
 static CUresult w_cuMemAlloc(CUdeviceptr* p, size_t n) { return p_cuMemAlloc(p, n); }
+static CUresult w_cuMemGetInfo(size_t* freeB, size_t* totalB) {
+    if (!p_cuMemGetInfo) return 500;
+    return p_cuMemGetInfo(freeB, totalB);
+}
 static CUresult w_cuMemFree(CUdeviceptr p) { return p_cuMemFree(p); }
 static CUresult w_cuMemAllocHost(void** p, size_t n) { return p_cuMemAllocHost(p, n); }
 static CUresult w_cuMemFreeHost(void* p) { return p_cuMemFreeHost(p); }
@@ -522,6 +530,15 @@ func CtxSynchronize() error {
 		return r
 	}
 	return nil
+}
+
+// MemGetInfo returns (free, total) device VRAM in bytes for the current CUDA context.
+func MemGetInfo() (uint64, uint64, error) {
+	var freeB, totalB C.size_t
+	if r := Result(C.w_cuMemGetInfo(&freeB, &totalB)); r != Success {
+		return 0, 0, fmt.Errorf("cuda MemGetInfo: %w", r)
+	}
+	return uint64(freeB), uint64(totalB), nil
 }
 
 // MemAlloc allocates n bytes of device VRAM.

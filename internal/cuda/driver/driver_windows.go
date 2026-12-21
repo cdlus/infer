@@ -28,6 +28,7 @@ var (
 	pCuCtxSynchronize           *syscall.LazyProc
 	pCuMemAlloc                 *syscall.LazyProc
 	pCuMemFree                  *syscall.LazyProc
+	pCuMemGetInfo               *syscall.LazyProc
 	pCuMemAllocHost             *syscall.LazyProc
 	pCuMemFreeHost              *syscall.LazyProc
 	pCuMemcpyHtoD               *syscall.LazyProc
@@ -91,6 +92,7 @@ func Init() error {
 		pCuCtxSynchronize = nvcuda.NewProc("cuCtxSynchronize")
 		pCuMemAlloc = nvcuda.NewProc("cuMemAlloc_v2")
 		pCuMemFree = nvcuda.NewProc("cuMemFree_v2")
+		pCuMemGetInfo = nvcuda.NewProc("cuMemGetInfo_v2")
 		pCuMemAllocHost = nvcuda.NewProc("cuMemAllocHost_v2")
 		pCuMemFreeHost = nvcuda.NewProc("cuMemFreeHost")
 		pCuMemcpyHtoD = nvcuda.NewProc("cuMemcpyHtoD_v2")
@@ -261,6 +263,19 @@ func CtxSynchronize() error {
 		return res
 	}
 	return nil
+}
+
+// MemGetInfo returns (free, total) device VRAM in bytes for the current CUDA context.
+func MemGetInfo() (uint64, uint64, error) {
+	if pCuMemGetInfo == nil || pCuMemGetInfo.Find() != nil {
+		return 0, 0, fmt.Errorf("cuda MemGetInfo: symbol unavailable")
+	}
+	var freeB, totalB uint64
+	r, _, _ := pCuMemGetInfo.Call(uintptr(unsafe.Pointer(&freeB)), uintptr(unsafe.Pointer(&totalB)))
+	if res := Result(r); res != Success {
+		return 0, 0, fmt.Errorf("cuda MemGetInfo: %w", res)
+	}
+	return freeB, totalB, nil
 }
 
 func MemAlloc(n uint64) (DevicePtr, error) {
