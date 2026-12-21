@@ -22,13 +22,23 @@ var AllTrainKernelNames = []string{
 	"train_cross_entropy_fwd_bwd",
 	"train_grad_norm_sq",
 	"train_adamw_step",
-	// Training Kernel Lab Round 1+2 Verified Pareto Winners (0 spills across sm_75/80/89):
+	// Training Kernel Lab Round 1-3 Verified Pareto Winners (0 spills across sm_75/80/89):
 	"train_gemm_f16tc_tn_128x128",
+	"train_gemm_f16tc_nn_128x128",
+	"train_gemm_f16tc_nt_128x128",
 	"train_transpose_f16",
 	"train_cast_f32_to_f16",
+	"train_cast_dual_trans_f16",
 	"train_fa2_fwd_hd64",
+	"train_fa2_fwd_hd64_f16",
 	"train_fa2_bwd_pre",
+	"train_fa2_bwd_pre_f16",
 	"train_fa2_bwd_hd64",
+	"train_add_rmsnorm_fwd_f16",
+	"train_swiglu_fwd_f16",
+	"train_swiglu_bwd_f16",
+	"train_rope_f32_to_f16",
+	"train_ce_fwd_bwd_f16",
 	"train_adamw_v4_fp16",
 }
 
@@ -60,13 +70,26 @@ func BuildTrainModule(targetSM int) string {
 	emitTrainSwiGLUKernels(&b)
 	emitTrainCrossEntropyKernel(&b)
 	emitTrainOptimizerKernels(&b)
-	// Training Kernel Lab Round 1+2 Pareto Winners (50.8x FA2 Fwd, 12.9x FA2 Bwd, 7x-12x Swizzled ldmatrix.x4 GEMM)
+	// Training Kernel Lab Round 1-3 Pareto Winners:
+	//   - Swizzled ldmatrix.x4 Split-K GEMM (7x-12x) + Fused Cast+DualTranspose
+	//   - FA2 TC Fwd F16 (50.8x, -96 MiB VRAM) + 4-Warp Bc=64 Zero-Atomic FA2 TC Bwd (19x vs v1, 0 spills!)
+	//   - Zero-Copy Fused Add+RMSNorm->F16 (1.69x), SwiGLU Fwd/Bwd->F16 (1.93x), RoPE->F16, CE->F16!
 	EmitTrainLabGemmTN128x128Swz(&b, "train_gemm_f16tc_tn_128x128", false)
+	EmitTrainLab3Gemm128x128SwzLayout(&b, "train_gemm_f16tc_nn_128x128", false, true)
+	EmitTrainLab3Gemm128x128SwzLayout(&b, "train_gemm_f16tc_nt_128x128", true, true)
 	EmitTrainLabTransposeF16(&b, "train_transpose_f16")
 	EmitTrainLabCastF32ToF16(&b, "train_cast_f32_to_f16")
+	EmitTrainLab3CastDualTransF16(&b, "train_cast_dual_trans_f16")
 	EmitTrainLabFA2FwdHD64(&b, "train_fa2_fwd_hd64")
+	EmitTrainLab3FA2FwdHD64F16(&b, "train_fa2_fwd_hd64_f16")
 	EmitTrainLabFA2BwdPre(&b, "train_fa2_bwd_pre")
-	EmitTrainLabFA2BwdHD64(&b, "train_fa2_bwd_hd64")
+	EmitTrainLab3FA2BwdPreF16(&b, "train_fa2_bwd_pre_f16")
+	EmitTrainLab3FA2BwdHD64BC64(&b, "train_fa2_bwd_hd64")
+	EmitTrainLab3AddRMSNormFwdF16(&b, "train_add_rmsnorm_fwd_f16")
+	EmitTrainLab3SwiGLUFwdF16(&b, "train_swiglu_fwd_f16")
+	EmitTrainLab3SwiGLUBwdF16(&b, "train_swiglu_bwd_f16")
+	EmitTrainLab3RoPEF32ToF16(&b, "train_rope_f32_to_f16")
+	EmitTrainLab3CrossEntropyF16(&b, "train_ce_fwd_bwd_f16")
 	EmitTrainLabAdamWV4FP16(&b, "train_adamw_v4_fp16")
 	return b.String()
 }

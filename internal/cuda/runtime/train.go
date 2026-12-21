@@ -212,35 +212,54 @@ type Trainer struct {
 	kargs  driver.KernelArgs
 
 	// Kernels
-	fnGemmF32    driver.Function
-	fnGemmF16TC  driver.Function
-	fnGemmTN128  driver.Function
-	fnTransF16   driver.Function
-	fnCastF16    driver.Function
-	fnEmbedFwd   driver.Function
-	fnEmbedBwd   driver.Function
-	fnRMSFwd     driver.Function
-	fnRMSBwd     driver.Function
-	fnAdd        driver.Function
-	fnRoPE       driver.Function
-	fnAttnFwd    driver.Function
-	fnAttnBwd    driver.Function
-	fnFA2Fwd64   driver.Function
-	fnFA2BwdPre  driver.Function
-	fnFA2Bwd64   driver.Function
-	fnSwiGLUFwd  driver.Function
-	fnSwiGLUBwd  driver.Function
-	fnCrossEnt   driver.Function
-	fnGradNormSq driver.Function
-	fnAdamW      driver.Function
-	fnAdamWV4F16 driver.Function
+	fnGemmF32       driver.Function
+	fnGemmF16TC     driver.Function
+	fnGemmTN128     driver.Function
+	fnGemmNN128     driver.Function
+	fnGemmNT128     driver.Function
+	fnTransF16      driver.Function
+	fnCastF16       driver.Function
+	fnCastDualTrans driver.Function
+	fnEmbedFwd      driver.Function
+	fnEmbedBwd      driver.Function
+	fnRMSFwd        driver.Function
+	fnRMSBwd        driver.Function
+	fnAddRMSFwdF16  driver.Function
+	fnAdd           driver.Function
+	fnRoPE          driver.Function
+	fnRoPEF16       driver.Function
+	fnAttnFwd       driver.Function
+	fnAttnBwd       driver.Function
+	fnFA2Fwd64      driver.Function
+	fnFA2Fwd64F16   driver.Function
+	fnFA2BwdPre     driver.Function
+	fnFA2BwdPreF16  driver.Function
+	fnFA2Bwd64      driver.Function
+	fnSwiGLUFwd     driver.Function
+	fnSwiGLUFwdF16  driver.Function
+	fnSwiGLUBwd     driver.Function
+	fnSwiGLUBwdF16  driver.Function
+	fnCrossEnt      driver.Function
+	fnCEF16         driver.Function
+	fnGradNormSq    driver.Function
+	fnAdamW         driver.Function
+	fnAdamWV4F16    driver.Function
 
 	// Fast-path flags
 	useFastTC     bool    // true when UseTensorCores && swizzled ldmatrix.x4 GEMM eligible
 	useFA2        bool    // true when UseTensorCores && HeadDim == 64
 	useFP16Act    bool    // store saved layer norms & ffnAct as FP16 (2x less activation VRAM!)
+	useLMFast16   bool    // zero-copy FP16 Final RMSNorm + Fused CE->F16 for Chunked LM-Head
 	ceChunkM      int     // chunk size along M for Chunked Linear Cross-Entropy (saves logits VRAM!)
 	fp16GradScale float32 // AMP gradient loss scale (1024.0 for FP16 TC to prevent subnormal underflow; 1.0 for FP32)
+
+	// CUDA Graph Capture for zero-overhead Forward+Backward replay
+	fbGraphExec   driver.GraphExec
+	graphCaptured bool
+	graphB        int
+	graphT        int
+	graphInvCount float32
+	disableGraphs bool
 
 	// Trainable parameters
 	params     []*trainParam
@@ -261,11 +280,12 @@ type Trainer struct {
 	dLoss    driver.DevicePtr // [maxM] float32
 	dNormSq  driver.DevicePtr // [1] float32
 
-	acts        []trainLayerAct
-	dXLast      driver.DevicePtr // [maxM, D] f32
-	dXFinalNorm driver.DevicePtr // [maxM, D] f32
-	dInvRmsFin  driver.DevicePtr // [maxM] f32
-	dLogits     driver.DevicePtr // [ceChunkM, V] f32 (chunked!)
+	acts          []trainLayerAct
+	dXLast        driver.DevicePtr // [maxM, D] f32
+	dXFinalNorm   driver.DevicePtr // [maxM, D] f32 (or 0 when useLMFast16)
+	dXFinalNorm16 driver.DevicePtr // [maxM, D] f16 (when useLMFast16)
+	dInvRmsFin    driver.DevicePtr // [maxM] f32
+	dLogits       driver.DevicePtr // [ceChunkM, V] f32 (chunked!)
 
 	// Shared layer transient & backward scratch (reused across all layers!)
 	dX       driver.DevicePtr // [maxM, D] f32
@@ -276,8 +296,10 @@ type Trainer struct {
 	dAttnOut driver.DevicePtr // [maxM, qDim] f32
 	dAttnD   driver.DevicePtr // [maxM, nH] f32 (for FA2 backward prepass)
 	dFfnAct  driver.DevicePtr // [maxM, H] f32 (also transient F32 ffnAct before cast)
-	dGate    driver.DevicePtr // [maxM, H] f32
-	dUp      driver.DevicePtr // [maxM, H] f32
+	dGate    driver.DevicePtr // [maxM, H] f32 (or 0 when useFP16Act)
+	dUp      driver.DevicePtr // [maxM, H] f32 (or 0 when useFP16Act)
+	dGate16  driver.DevicePtr // [maxM, H] f16 (when useFP16Act)
+	dUp16    driver.DevicePtr // [maxM, H] f16 (when useFP16Act)
 
 	// Reusable FP16 scratch buffers for fast swizzled GEMM & transpose
 	dTmpA16  driver.DevicePtr
@@ -332,6 +354,8 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		qDim >= 32 && qDim%32 == 0 &&
 		kvDim >= 32 && kvDim%32 == 0
 
+	lmFast16OK := fp16ActOK && cfg.VocabSize >= 32 && cfg.VocabSize%32 == 0 && ceChunk >= 32 && ceChunk%32 == 0
+
 	gradScaleInit := float32(1.0)
 	if cfg.UseTensorCores {
 		gradScaleInit = 1024.0
@@ -348,6 +372,7 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		useFastTC:     cfg.UseTensorCores,
 		useFA2:        cfg.UseTensorCores && cfg.HeadDim == 64,
 		useFP16Act:    fp16ActOK,
+		useLMFast16:   lmFast16OK,
 		fp16GradScale: gradScaleInit,
 	}
 	if cfg.Arch == "qwen2" || cfg.Arch == "qwen3" {
@@ -449,6 +474,11 @@ func (tr *Trainer) Close() {
 	if tr.ctx != 0 {
 		_ = driver.SetCurrentContext(tr.ctx)
 		_ = driver.CtxSynchronize()
+	}
+	if tr.fbGraphExec != 0 {
+		driver.GraphExecDestroy(tr.fbGraphExec)
+		tr.fbGraphExec = 0
+		tr.graphCaptured = false
 	}
 	for _, p := range tr.allocs {
 		if p != 0 {
@@ -575,22 +605,32 @@ func (tr *Trainer) resolveKernels() error {
 		{"train_gemm_f32", &tr.fnGemmF32},
 		{"train_gemm_f16tc_f32", &tr.fnGemmF16TC},
 		{"train_gemm_f16tc_tn_128x128", &tr.fnGemmTN128},
+		{"train_gemm_f16tc_nn_128x128", &tr.fnGemmNN128},
+		{"train_gemm_f16tc_nt_128x128", &tr.fnGemmNT128},
 		{"train_transpose_f16", &tr.fnTransF16},
 		{"train_cast_f32_to_f16", &tr.fnCastF16},
+		{"train_cast_dual_trans_f16", &tr.fnCastDualTrans},
 		{"train_embed_fwd", &tr.fnEmbedFwd},
 		{"train_embed_bwd", &tr.fnEmbedBwd},
 		{"train_rmsnorm_fwd", &tr.fnRMSFwd},
 		{"train_rmsnorm_bwd", &tr.fnRMSBwd},
+		{"train_add_rmsnorm_fwd_f16", &tr.fnAddRMSFwdF16},
 		{"train_add_f32", &tr.fnAdd},
 		{"train_rope_f32", &tr.fnRoPE},
+		{"train_rope_f32_to_f16", &tr.fnRoPEF16},
 		{"train_attn_causal_fwd", &tr.fnAttnFwd},
 		{"train_attn_causal_bwd", &tr.fnAttnBwd},
 		{"train_fa2_fwd_hd64", &tr.fnFA2Fwd64},
+		{"train_fa2_fwd_hd64_f16", &tr.fnFA2Fwd64F16},
 		{"train_fa2_bwd_pre", &tr.fnFA2BwdPre},
+		{"train_fa2_bwd_pre_f16", &tr.fnFA2BwdPreF16},
 		{"train_fa2_bwd_hd64", &tr.fnFA2Bwd64},
 		{"train_swiglu_fwd", &tr.fnSwiGLUFwd},
+		{"train_swiglu_fwd_f16", &tr.fnSwiGLUFwdF16},
 		{"train_swiglu_bwd", &tr.fnSwiGLUBwd},
+		{"train_swiglu_bwd_f16", &tr.fnSwiGLUBwdF16},
 		{"train_cross_entropy_fwd_bwd", &tr.fnCrossEnt},
+		{"train_ce_fwd_bwd_f16", &tr.fnCEF16},
 		{"train_grad_norm_sq", &tr.fnGradNormSq},
 		{"train_adamw_step", &tr.fnAdamW},
 		{"train_adamw_v4_fp16", &tr.fnAdamWV4F16},
@@ -688,8 +728,10 @@ func (tr *Trainer) allocActivations() error {
 				return err
 			}
 		}
-		if a.attnOut, err = tr.allocF32(M * tr.qDim); err != nil {
-			return err
+		if !(tr.useFA2 && tr.useFP16Act) {
+			if a.attnOut, err = tr.allocF32(M * tr.qDim); err != nil {
+				return err
+			}
 		}
 		if tr.useFP16Act {
 			if a.attnOut16, err = tr.allocF16(M * tr.qDim); err != nil {
@@ -734,8 +776,14 @@ func (tr *Trainer) allocActivations() error {
 	if tr.dXLast, err = tr.allocF32(M * D); err != nil {
 		return err
 	}
-	if tr.dXFinalNorm, err = tr.allocF32(M * D); err != nil {
-		return err
+	if tr.useLMFast16 {
+		if tr.dXFinalNorm16, err = tr.allocF16(M * D); err != nil {
+			return err
+		}
+	} else {
+		if tr.dXFinalNorm, err = tr.allocF32(M * D); err != nil {
+			return err
+		}
 	}
 	if tr.dInvRmsFin, err = tr.allocF32(M); err != nil {
 		return err
@@ -772,23 +820,35 @@ func (tr *Trainer) allocActivations() error {
 	if tr.dFfnAct, err = tr.allocF32(M * H); err != nil {
 		return err
 	}
-	if tr.dGate, err = tr.allocF32(M * H); err != nil {
-		return err
-	}
-	if tr.dUp, err = tr.allocF32(M * H); err != nil {
-		return err
+	if tr.useFP16Act {
+		if tr.dGate16, err = tr.allocF16(M * H); err != nil {
+			return err
+		}
+		if tr.dUp16, err = tr.allocF16(M * H); err != nil {
+			return err
+		}
+	} else {
+		if tr.dGate, err = tr.allocF32(M * H); err != nil {
+			return err
+		}
+		if tr.dUp, err = tr.allocF32(M * H); err != nil {
+			return err
+		}
 	}
 
 	if tr.useFastTC {
-		maxElems := max(M*H, max(M*tr.qDim, max(tr.ceChunkM*V, max(H*D, V*D))))
+		// Zero-Transpose NN/NT GEMMs only need a single FP16 cast scratch buffer dTmpA16!
+		maxElems := max(M*H, max(M*tr.qDim, tr.ceChunkM*V))
 		if tr.dTmpA16, err = tr.allocF16(maxElems); err != nil {
 			return err
 		}
-		if tr.dTmpT16, err = tr.allocF16(maxElems); err != nil {
-			return err
-		}
-		if tr.dTmpT216, err = tr.allocF16(max(M*D, max(M*H, max(M*tr.qDim, tr.ceChunkM*D)))); err != nil {
-			return err
+		if !tr.useFP16Act {
+			if tr.dTmpT16, err = tr.allocF16(max(maxElems, max(H*D, V*D))); err != nil {
+				return err
+			}
+			if tr.dTmpT216, err = tr.allocF16(max(M*D, max(M*H, max(M*tr.qDim, tr.ceChunkM*D)))); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -819,6 +879,50 @@ func (tr *Trainer) transposeF16(src, dst driver.DevicePtr, rows, cols int) {
 	_ = tr.launch(tr.fnTransF16, uint32((cols+31)/32), uint32((rows+31)/32), 1, 32, 8, 1, 4)
 }
 
+// castDualTransF16 reads FP32 src[rows, cols] ONCE and writes BOTH row-major FP16 dstF16[rows, cols]
+// AND transposed FP16 dstTF16[cols, rows] in a single bank-conflict-free SMEM pass!
+func (tr *Trainer) castDualTransF16(srcF32, dstF16, dstTF16 driver.DevicePtr, rows, cols int) {
+	tr.kargs.Vals[0] = uint64(srcF32)
+	tr.kargs.Vals[1] = uint64(dstF16)
+	tr.kargs.Vals[2] = uint64(dstTF16)
+	tr.kargs.Vals[3] = uint64(uint32(rows))
+	tr.kargs.Vals[4] = uint64(uint32(cols))
+	_ = tr.launch(tr.fnCastDualTrans, uint32((cols+31)/32), uint32((rows+31)/32), 1, 32, 8, 1, 5)
+}
+
+// gemmBwdDWPreT runs dW[N, K] += dYT16[N, M] @ xT16[K, M]^T directly with zero transpose!
+func (tr *Trainer) gemmBwdDWPreT(dYT16, xT16 driver.DevicePtr, w *trainParam, N, K, M int) {
+	tr.gemmTN128(dYT16, xT16, w.g, N, K, M, 1.0, true)
+}
+
+// addRMSNormFwdF16 fuses optional residual add (xOut = xIn + subOut when subOut != 0) + RMSNorm -> FP16!
+func (tr *Trainer) addRMSNormFwdF16(xIn, subOut, w, xOut, yF16, invRms driver.DevicePtr, M, D int) {
+	tr.kargs.Vals[0] = uint64(xIn)
+	tr.kargs.Vals[1] = uint64(subOut)
+	tr.kargs.Vals[2] = uint64(w)
+	tr.kargs.Vals[3] = uint64(xOut)
+	tr.kargs.Vals[4] = uint64(yF16)
+	tr.kargs.Vals[5] = uint64(invRms)
+	tr.kargs.Vals[6] = uint64(uint32(M))
+	tr.kargs.Vals[7] = uint64(uint32(D))
+	tr.kargs.Vals[8] = uint64(math.Float32bits(tr.Cfg.RMSNormEps))
+	_ = tr.launch(tr.fnAddRMSFwdF16, uint32(M), 1, 1, 256, 1, 1, 9)
+}
+
+// ropeF32ToF16 applies RoPE reading FP32 and writing FP16 directly (eliminates Q/K casts)!
+func (tr *Trainer) ropeF32ToF16(xF32, outF16 driver.DevicePtr, M, T, nHeads int, sign float32) {
+	tr.kargs.Vals[0] = uint64(xF32)
+	tr.kargs.Vals[1] = uint64(outF16)
+	tr.kargs.Vals[2] = uint64(tr.dCos)
+	tr.kargs.Vals[3] = uint64(tr.dSin)
+	tr.kargs.Vals[4] = uint64(uint32(T))
+	tr.kargs.Vals[5] = uint64(uint32(nHeads))
+	tr.kargs.Vals[6] = uint64(uint32(tr.Cfg.HeadDim))
+	tr.kargs.Vals[7] = uint64(tr.ropeNeox)
+	tr.kargs.Vals[8] = uint64(math.Float32bits(sign))
+	_ = tr.launch(tr.fnRoPEF16, uint32(nHeads), uint32(M), 1, 128, 1, 1, 9)
+}
+
 func (tr *Trainer) gemm(A, B, C driver.DevicePtr, M, N, K int, flags uint32, beta float32) {
 	tr.kargs.Vals[0] = uint64(A)
 	tr.kargs.Vals[1] = uint64(B)
@@ -837,9 +941,9 @@ func (tr *Trainer) gemm(A, B, C driver.DevicePtr, M, N, K int, flags uint32, bet
 	}
 }
 
-// gemmTN128 executes C[M, N] = (addMode?C:0) + A16[M, K] @ B16[N, K]^T via our 17.5-20.4 TFLOPS
-// CUTLASS-grade swizzled ldmatrix.x4 double-buffered Split-K FP16->FP32 Tensor Core kernel!
-func (tr *Trainer) gemmTN128(A16, B16, C32 driver.DevicePtr, M, N, K int, beta float32, allowSplitK bool) {
+// gemm128 runs our CUTLASS-grade 128x128x32 XOR-swizzled ldmatrix.x4 Split-K GEMM
+// for any layout (fn = fnGemmTN128 / fnGemmNN128 / fnGemmNT128) with ZERO transposes!
+func (tr *Trainer) gemm128(fn driver.Function, A16, B16, C32 driver.DevicePtr, M, N, K int, beta float32, allowSplitK bool) {
 	splitK := 1
 	addMode := uint32(0)
 	if beta != 0 {
@@ -876,7 +980,11 @@ func (tr *Trainer) gemmTN128(A16, B16, C32 driver.DevicePtr, M, N, K int, beta f
 	tr.kargs.Vals[4] = uint64(uint32(N))
 	tr.kargs.Vals[5] = uint64(uint32(K))
 	tr.kargs.Vals[6] = uint64(addMode)
-	_ = tr.launch(tr.fnGemmTN128, uint32((M+127)/128), uint32((N+127)/128), uint32(splitK), 256, 1, 1, 7)
+	_ = tr.launch(fn, uint32((M+127)/128), uint32((N+127)/128), uint32(splitK), 256, 1, 1, 7)
+}
+
+func (tr *Trainer) gemmTN128(A16, B16, C32 driver.DevicePtr, M, N, K int, beta float32, allowSplitK bool) {
+	tr.gemm128(tr.fnGemmTN128, A16, B16, C32, M, N, K, beta, allowSplitK)
 }
 
 // gemmFwd runs Forward Linear Y[M, N] = beta*Y + X[M, K] @ W[N, K]^T using fast swizzled TC when K%32==0.
@@ -888,21 +996,19 @@ func (tr *Trainer) gemmFwd(x32, x16 driver.DevicePtr, w *trainParam, out32 drive
 	tr.gemm(x32, w.w, out32, M, N, K, gemmTransB, beta)
 }
 
-// gemmBwdDX runs Backward dX[M, K] = beta*dX + dY[M, N] @ W[N, K] via transpose(W16) + fast swizzled TN!
+// gemmBwdDX runs Backward dX[M, K] = beta*dX + dY[M, N] @ W[N, K] via NATIVE ZERO-TRANSPOSE NN ldmatrix.x4.trans!
 func (tr *Trainer) gemmBwdDX(dY32, dY16 driver.DevicePtr, w *trainParam, dX32 driver.DevicePtr, M, K, N int, beta float32) {
-	if tr.useFastTC && N >= 32 && N%32 == 0 && w.w16 != 0 && dY16 != 0 {
-		tr.transposeF16(w.w16, tr.dTmpT16, N, K) // W[N, K] -> W^T[K, N]
-		tr.gemmTN128(dY16, tr.dTmpT16, dX32, M, K, N, beta, false)
+	if tr.useFastTC && N >= 32 && N%32 == 0 && K >= 8 && K%8 == 0 && w.w16 != 0 && dY16 != 0 {
+		tr.gemm128(tr.fnGemmNN128, dY16, w.w16, dX32, M, K, N, beta, false)
 		return
 	}
 	tr.gemm(dY32, w.w, dX32, M, K, N, 0, beta)
 }
 
-// gemmBwdDW runs Backward dW[N, K] += dY[M, N]^T @ X[M, K] using pre-transposed xT16[K, M] + fast Split-K TN!
-func (tr *Trainer) gemmBwdDW(dY32, dY16, x32, xT16 driver.DevicePtr, w *trainParam, N, K, M int) {
-	if tr.useFastTC && M >= 32 && M%32 == 0 && dY16 != 0 && xT16 != 0 {
-		tr.transposeF16(dY16, tr.dTmpT16, M, N) // dY[M, N] -> dY^T[N, M]
-		tr.gemmTN128(tr.dTmpT16, xT16, w.g, N, K, M, 1.0, true)
+// gemmBwdDW runs Backward dW[N, K] += dY[M, N]^T @ X[M, K] via NATIVE ZERO-TRANSPOSE Split-K NT ldmatrix.x4.trans!
+func (tr *Trainer) gemmBwdDW(dY32, dY16, x32, x16 driver.DevicePtr, w *trainParam, N, K, M int) {
+	if tr.useFastTC && M >= 32 && M%32 == 0 && N >= 8 && N%8 == 0 && K >= 8 && K%8 == 0 && dY16 != 0 && x16 != 0 {
+		tr.gemm128(tr.fnGemmNT128, dY16, x16, w.g, N, K, M, 1.0, true)
 		return
 	}
 	tr.gemm(dY32, x32, w.g, N, K, M, gemmTransA, 1.0)
@@ -991,18 +1097,82 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 		return 0, err
 	}
 
-	D := tr.Cfg.Dim
-	H := tr.Cfg.HiddenDim
-	V := tr.Cfg.VocabSize
-	attnScale := float32(1.0 / math.Sqrt(float64(tr.Cfg.HeadDim)))
-
-	// Upload tokens & targets
+	// Upload tokens & targets (outside CUDA Graph so Go slice addresses may vary per call)
 	if err := driver.MemcpyHtoDAsync(tr.dTokens, unsafe.Pointer(&tokens[0]), uint64(M)*4, tr.stream); err != nil {
 		return 0, err
 	}
 	if err := driver.MemcpyHtoDAsync(tr.dTargets, unsafe.Pointer(&targets[0]), uint64(M)*4, tr.stream); err != nil {
 		return 0, err
 	}
+
+	invCount := (lossScale * tr.fp16GradScale) / float32(validCount)
+
+	// Zero-overhead CUDA Graph Capture & Replay for Forward+Backward (~350 launches -> 1 GraphLaunch!)
+	canGraph := doBackward && !tr.disableGraphs && driver.SupportsGraphs() && B == tr.Cfg.BatchSize && T == tr.Cfg.MaxSeqLen
+	if canGraph {
+		if !tr.graphCaptured || tr.graphB != B || tr.graphT != T || tr.graphInvCount != invCount {
+			if tr.fbGraphExec != 0 {
+				driver.GraphExecDestroy(tr.fbGraphExec)
+				tr.fbGraphExec = 0
+				tr.graphCaptured = false
+			}
+			if err := driver.StreamBeginCapture(tr.stream, driver.StreamCaptureModeThreadLocal); err == nil {
+				tr.recordForwardBackward(B, T, invCount, true)
+				g, endErr := driver.StreamEndCapture(tr.stream)
+				if endErr == nil {
+					exec, instErr := driver.GraphInstantiate(g)
+					driver.GraphDestroy(g)
+					if instErr == nil {
+						tr.fbGraphExec = exec
+						tr.graphCaptured = true
+						tr.graphB = B
+						tr.graphT = T
+						tr.graphInvCount = invCount
+					} else {
+						tr.disableGraphs = true
+					}
+				} else {
+					tr.disableGraphs = true
+				}
+			} else {
+				tr.disableGraphs = true
+			}
+		}
+		if tr.graphCaptured {
+			if err := driver.GraphLaunch(tr.fbGraphExec, tr.stream); err != nil {
+				tr.disableGraphs = true
+				tr.recordForwardBackward(B, T, invCount, true)
+			}
+		} else {
+			tr.recordForwardBackward(B, T, invCount, true)
+		}
+	} else {
+		tr.recordForwardBackward(B, T, invCount, doBackward)
+	}
+
+	// Copy per-token losses to host and average over validCount
+	losses := make([]float32, M)
+	if err := driver.StreamSynchronize(tr.stream); err != nil {
+		return 0, fmt.Errorf("cuda/train: StreamSynchronize: %w", err)
+	}
+	if err := driver.MemcpyDtoH(unsafe.Pointer(&losses[0]), tr.dLoss, uint64(M)*4); err != nil {
+		return 0, err
+	}
+	var sumLoss float64
+	for _, v := range losses {
+		sumLoss += float64(v)
+	}
+	return float32(sumLoss / float64(validCount)), nil
+}
+
+func (tr *Trainer) recordForwardBackward(B, T int, invCount float32, doBackward bool) {
+	M := B * T
+	D := tr.Cfg.Dim
+	H := tr.Cfg.HiddenDim
+	V := tr.Cfg.VocabSize
+	attnScale := float32(1.0 / math.Sqrt(float64(tr.Cfg.HeadDim)))
+	fastM := tr.useFastTC && M >= 32 && M%32 == 0
+	fp16ZeroCopy := tr.useFP16Act && fastM
 
 	// 1. Embedding lookup -> acts[0].xIn
 	tr.kargs.Vals[0] = uint64(tr.tokEmb.w)
@@ -1011,6 +1181,11 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 	tr.kargs.Vals[3] = uint64(uint32(M))
 	tr.kargs.Vals[4] = uint64(uint32(D))
 	_ = tr.launch(tr.fnEmbedFwd, uint32(M), 1, 1, 256, 1, 1, 5)
+
+	// Layer 0 initial RMSNorm -> FP16 directly (layers 1..NLayers-1 fuse this with prev layer W2 residual add!)
+	if fp16ZeroCopy {
+		tr.addRMSNormFwdF16(tr.acts[0].xIn, 0, tr.layers[0].attnNorm.w, 0, tr.acts[0].xNorm1_16, tr.acts[0].invRms1, M, D)
+	}
 
 	// 2. Transformer Layers Forward
 	for l := 0; l < tr.Cfg.NLayers; l++ {
@@ -1023,12 +1198,14 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 
 		// Attention block: RMSNorm -> Q, K, V -> RoPE -> Causal GQA Attention -> Wo + residual
 		xn1F32 := a.xNorm1
-		if tr.useFP16Act {
-			xn1F32 = tr.dXNorm
-		}
-		tr.rmsNormFwd(a.xIn, lp.attnNorm.w, xn1F32, a.invRms1, M, D)
-		if tr.useFP16Act {
-			tr.castF32ToF16(xn1F32, a.xNorm1_16, M*D)
+		if !fp16ZeroCopy {
+			if tr.useFP16Act {
+				xn1F32 = tr.dXNorm
+			}
+			tr.rmsNormFwd(a.xIn, lp.attnNorm.w, xn1F32, a.invRms1, M, D)
+			if tr.useFP16Act {
+				tr.castF32ToF16(xn1F32, a.xNorm1_16, M*D)
+			}
 		}
 
 		qBuf, kBuf, vBuf := a.q, a.k, a.v
@@ -1038,25 +1215,33 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 		tr.gemmFwd(xn1F32, a.xNorm1_16, lp.wq, qBuf, M, tr.qDim, D, 0.0)
 		tr.gemmFwd(xn1F32, a.xNorm1_16, lp.wk, kBuf, M, tr.kvDim, D, 0.0)
 		tr.gemmFwd(xn1F32, a.xNorm1_16, lp.wv, vBuf, M, tr.kvDim, D, 0.0)
-		tr.rope(qBuf, M, T, tr.Cfg.NHeads, 1.0)
-		tr.rope(kBuf, M, T, tr.Cfg.NKVHeads, 1.0)
 
 		if tr.useFA2 {
-			tr.castF32ToF16(qBuf, a.q16, M*tr.qDim)
-			tr.castF32ToF16(kBuf, a.k16, M*tr.kvDim)
+			tr.ropeF32ToF16(qBuf, a.q16, M, T, tr.Cfg.NHeads, 1.0)
+			tr.ropeF32ToF16(kBuf, a.k16, M, T, tr.Cfg.NKVHeads, 1.0)
 			tr.castF32ToF16(vBuf, a.v16, M*tr.kvDim)
 			tr.kargs.Vals[0] = uint64(a.q16)
 			tr.kargs.Vals[1] = uint64(a.k16)
 			tr.kargs.Vals[2] = uint64(a.v16)
-			tr.kargs.Vals[3] = uint64(a.attnOut)
+			if tr.useFP16Act {
+				tr.kargs.Vals[3] = uint64(a.attnOut16)
+			} else {
+				tr.kargs.Vals[3] = uint64(a.attnOut)
+			}
 			tr.kargs.Vals[4] = uint64(a.lse)
 			tr.kargs.Vals[5] = uint64(uint32(B))
 			tr.kargs.Vals[6] = uint64(uint32(T))
 			tr.kargs.Vals[7] = uint64(uint32(tr.Cfg.NHeads))
 			tr.kargs.Vals[8] = uint64(uint32(tr.Cfg.NKVHeads))
 			tr.kargs.Vals[9] = uint64(math.Float32bits(attnScale))
-			_ = tr.launch(tr.fnFA2Fwd64, uint32((T+63)/64), uint32(B*tr.Cfg.NHeads), 1, 128, 1, 1, 10)
+			if tr.useFP16Act {
+				_ = tr.launch(tr.fnFA2Fwd64F16, uint32((T+63)/64), uint32(B*tr.Cfg.NHeads), 1, 128, 1, 1, 10)
+			} else {
+				_ = tr.launch(tr.fnFA2Fwd64, uint32((T+63)/64), uint32(B*tr.Cfg.NHeads), 1, 128, 1, 1, 10)
+			}
 		} else {
+			tr.rope(qBuf, M, T, tr.Cfg.NHeads, 1.0)
+			tr.rope(kBuf, M, T, tr.Cfg.NKVHeads, 1.0)
 			tr.kargs.Vals[0] = uint64(qBuf)
 			tr.kargs.Vals[1] = uint64(kBuf)
 			tr.kargs.Vals[2] = uint64(vBuf)
@@ -1069,85 +1254,131 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 			tr.kargs.Vals[9] = uint64(uint32(tr.Cfg.HeadDim))
 			tr.kargs.Vals[10] = uint64(math.Float32bits(attnScale))
 			_ = tr.launch(tr.fnAttnFwd, uint32(T), uint32(B*tr.Cfg.NHeads), 1, 32, 1, 1, 11)
+			if tr.useFP16Act {
+				tr.castF32ToF16(a.attnOut, a.attnOut16, M*tr.qDim)
+			}
 		}
 
-		if tr.useFP16Act {
-			tr.castF32ToF16(a.attnOut, a.attnOut16, M*tr.qDim)
-		}
-		_ = driver.MemcpyDtoDAsync(a.xMid, a.xIn, uint64(M*D)*4, tr.stream)
-		tr.gemmFwd(a.attnOut, a.attnOut16, lp.wo, a.xMid, M, D, tr.qDim, 1.0)
-
-		// SwiGLU FFN block: RMSNorm -> Gate/Up -> SwiGLU -> W2 + residual
+		// Wo GEMM + Fused Residual Add + FFN RMSNorm -> FP16 (eliminates MemcpyDtoD + beta=1 read + norm cast!)
 		xn2F32 := a.xNorm2
-		if tr.useFP16Act {
-			xn2F32 = tr.dXNorm
+		if fp16ZeroCopy {
+			tr.gemmFwd(a.attnOut, a.attnOut16, lp.wo, tr.dX, M, D, tr.qDim, 0.0)
+			tr.addRMSNormFwdF16(a.xIn, tr.dX, lp.ffnNorm.w, a.xMid, a.xNorm2_16, a.invRms2, M, D)
+		} else {
+			_ = driver.MemcpyDtoDAsync(a.xMid, a.xIn, uint64(M*D)*4, tr.stream)
+			tr.gemmFwd(a.attnOut, a.attnOut16, lp.wo, a.xMid, M, D, tr.qDim, 1.0)
+			if tr.useFP16Act {
+				xn2F32 = tr.dXNorm
+			}
+			tr.rmsNormFwd(a.xMid, lp.ffnNorm.w, xn2F32, a.invRms2, M, D)
+			if tr.useFP16Act {
+				tr.castF32ToF16(xn2F32, a.xNorm2_16, M*D)
+			}
 		}
-		tr.rmsNormFwd(a.xMid, lp.ffnNorm.w, xn2F32, a.invRms2, M, D)
-		if tr.useFP16Act {
-			tr.castF32ToF16(xn2F32, a.xNorm2_16, M*D)
-		}
+
+		// SwiGLU FFN block: Gate/Up -> Fused SwiGLU->F16 -> W2 + Fused Residual Add + Next RMSNorm
 		tr.gemmFwd(xn2F32, a.xNorm2_16, lp.w1, a.gate, M, H, D, 0.0)
 		tr.gemmFwd(xn2F32, a.xNorm2_16, lp.w3, a.up, M, H, D, 0.0)
 
-		ffnBuf := a.ffnAct
-		if tr.useFP16Act {
-			ffnBuf = tr.dFfnAct
-		}
 		mh := uint32(M * H)
-		tr.kargs.Vals[0] = uint64(a.gate)
-		tr.kargs.Vals[1] = uint64(a.up)
-		tr.kargs.Vals[2] = uint64(ffnBuf)
-		tr.kargs.Vals[3] = uint64(mh)
-		_ = tr.launch(tr.fnSwiGLUFwd, (mh+255)/256, 1, 1, 256, 1, 1, 4)
-		if tr.useFP16Act {
-			tr.castF32ToF16(ffnBuf, a.ffnAct16, M*H)
+		ffnBuf := a.ffnAct
+		if fp16ZeroCopy {
+			tr.kargs.Vals[0] = uint64(a.gate)
+			tr.kargs.Vals[1] = uint64(a.up)
+			tr.kargs.Vals[2] = uint64(a.ffnAct16)
+			tr.kargs.Vals[3] = uint64(mh)
+			_ = tr.launch(tr.fnSwiGLUFwdF16, (mh+255)/256, 1, 1, 256, 1, 1, 4)
+		} else {
+			if tr.useFP16Act {
+				ffnBuf = tr.dFfnAct
+			}
+			tr.kargs.Vals[0] = uint64(a.gate)
+			tr.kargs.Vals[1] = uint64(a.up)
+			tr.kargs.Vals[2] = uint64(ffnBuf)
+			tr.kargs.Vals[3] = uint64(mh)
+			_ = tr.launch(tr.fnSwiGLUFwd, (mh+255)/256, 1, 1, 256, 1, 1, 4)
+			if tr.useFP16Act {
+				tr.castF32ToF16(ffnBuf, a.ffnAct16, M*H)
+			}
 		}
 
-		_ = driver.MemcpyDtoDAsync(xNext, a.xMid, uint64(M*D)*4, tr.stream)
-		tr.gemmFwd(ffnBuf, a.ffnAct16, lp.w2, xNext, M, D, H, 1.0)
+		if fp16ZeroCopy && l+1 < tr.Cfg.NLayers {
+			nextLP := &tr.layers[l+1]
+			nextA := &tr.acts[l+1]
+			tr.gemmFwd(0, a.ffnAct16, lp.w2, tr.dX, M, D, H, 0.0)
+			tr.addRMSNormFwdF16(a.xMid, tr.dX, nextLP.attnNorm.w, nextA.xIn, nextA.xNorm1_16, nextA.invRms1, M, D)
+		} else if fp16ZeroCopy && tr.useLMFast16 {
+			tr.gemmFwd(0, a.ffnAct16, lp.w2, tr.dX, M, D, H, 0.0)
+			tr.addRMSNormFwdF16(a.xMid, tr.dX, tr.outputNorm.w, tr.dXLast, tr.dXFinalNorm16, tr.dInvRmsFin, M, D)
+		} else {
+			_ = driver.MemcpyDtoDAsync(xNext, a.xMid, uint64(M*D)*4, tr.stream)
+			tr.gemmFwd(ffnBuf, a.ffnAct16, lp.w2, xNext, M, D, H, 1.0)
+		}
 	}
 
 	// 3. Final RMSNorm + Chunked Linear Cross-Entropy Fwd (& Bwd!)
-	tr.rmsNormFwd(tr.dXLast, tr.outputNorm.w, tr.dXFinalNorm, tr.dInvRmsFin, M, D)
-	invCount := (lossScale * tr.fp16GradScale) / float32(validCount)
+	lmFast := fp16ZeroCopy && tr.useLMFast16
+	if !lmFast {
+		tr.rmsNormFwd(tr.dXLast, tr.outputNorm.w, tr.dXFinalNorm, tr.dInvRmsFin, M, D)
+	}
 
 	for mOff := 0; mOff < M; mOff += tr.ceChunkM {
 		cm := tr.ceChunkM
 		if mOff+cm > M {
 			cm = M - mOff
 		}
-		xFinSlice := tr.dXFinalNorm + driver.DevicePtr(uint64(mOff*D)*4)
 		tgtSlice := tr.dTargets + driver.DevicePtr(uint64(mOff)*4)
 		lossSlice := tr.dLoss + driver.DevicePtr(uint64(mOff)*4)
 
-		var xFin16 driver.DevicePtr
-		if tr.useFastTC && D >= 32 && D%32 == 0 {
-			xFin16 = tr.dTmpA16
-			tr.castF32ToF16(xFinSlice, xFin16, cm*D)
-		}
-		tr.gemmFwd(xFinSlice, xFin16, tr.lmHead, tr.dLogits, cm, V, D, 0.0)
+		if lmFast && cm >= 32 && cm%32 == 0 {
+			xFin16Slice := tr.dXFinalNorm16 + driver.DevicePtr(uint64(mOff*D)*2)
+			tr.gemmTN128(xFin16Slice, tr.lmHead.w16, tr.dLogits, cm, V, D, 0.0, false)
 
-		tr.kargs.Vals[0] = uint64(tr.dLogits)
-		tr.kargs.Vals[1] = uint64(tgtSlice)
-		tr.kargs.Vals[2] = uint64(tr.dLogits) // in-place dLogits!
-		tr.kargs.Vals[3] = uint64(lossSlice)
-		tr.kargs.Vals[4] = uint64(uint32(cm))
-		tr.kargs.Vals[5] = uint64(uint32(V))
-		tr.kargs.Vals[6] = uint64(math.Float32bits(invCount))
-		_ = tr.launch(tr.fnCrossEnt, uint32(cm), 1, 1, 256, 1, 1, 7)
+			// Fused Cross-Entropy writing FP16 dLogits directly into tr.dTmpA16!
+			tr.kargs.Vals[0] = uint64(tr.dLogits)
+			tr.kargs.Vals[1] = uint64(tgtSlice)
+			tr.kargs.Vals[2] = uint64(tr.dTmpA16)
+			tr.kargs.Vals[3] = uint64(lossSlice)
+			tr.kargs.Vals[4] = uint64(uint32(cm))
+			tr.kargs.Vals[5] = uint64(uint32(V))
+			tr.kargs.Vals[6] = uint64(math.Float32bits(invCount))
+			_ = tr.launch(tr.fnCEF16, uint32(cm), 1, 1, 256, 1, 1, 7)
 
-		if doBackward {
-			dxNormSlice := tr.dXNorm + driver.DevicePtr(uint64(mOff*D)*4)
-			if tr.useFastTC && cm >= 32 && cm%32 == 0 && V >= 32 && V%32 == 0 && D >= 32 && D%32 == 0 {
-				// dWlm += dLogits^T @ xFinSlice, dXNormSlice = dLogits @ Wlm
-				tr.castF32ToF16(xFinSlice, tr.dTmpT16, cm*D)
-				tr.transposeF16(tr.dTmpT16, tr.dTmpT216, cm, D) // xFin^T [D, cm]
-				tr.castF32ToF16(tr.dLogits, tr.dTmpA16, cm*V)
-				tr.gemmBwdDW(tr.dLogits, tr.dTmpA16, xFinSlice, tr.dTmpT216, tr.lmHead, V, D, cm)
-				tr.gemmBwdDX(tr.dLogits, tr.dTmpA16, tr.lmHead, dxNormSlice, cm, D, V, 0.0)
-			} else {
-				tr.gemm(tr.dLogits, xFinSlice, tr.lmHead.g, V, D, cm, gemmTransA, 1.0)
-				tr.gemm(tr.dLogits, tr.lmHead.w, dxNormSlice, cm, D, V, 0, 0.0)
+			if doBackward {
+				dxNormSlice := tr.dXNorm + driver.DevicePtr(uint64(mOff*D)*4)
+				// ZERO TRANSPOSES: native NT for dWlm & native NN for dxNormSlice!
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, xFin16Slice, tr.lmHead, V, D, cm)
+				tr.gemmBwdDX(0, tr.dTmpA16, tr.lmHead, dxNormSlice, cm, D, V, 0.0)
+			}
+		} else {
+			xFinSlice := tr.dXFinalNorm + driver.DevicePtr(uint64(mOff*D)*4)
+			var xFin16 driver.DevicePtr
+			if tr.useFastTC && D >= 32 && D%32 == 0 {
+				xFin16 = tr.dTmpA16
+				tr.castF32ToF16(xFinSlice, xFin16, cm*D)
+			}
+			tr.gemmFwd(xFinSlice, xFin16, tr.lmHead, tr.dLogits, cm, V, D, 0.0)
+
+			tr.kargs.Vals[0] = uint64(tr.dLogits)
+			tr.kargs.Vals[1] = uint64(tgtSlice)
+			tr.kargs.Vals[2] = uint64(tr.dLogits) // in-place dLogits!
+			tr.kargs.Vals[3] = uint64(lossSlice)
+			tr.kargs.Vals[4] = uint64(uint32(cm))
+			tr.kargs.Vals[5] = uint64(uint32(V))
+			tr.kargs.Vals[6] = uint64(math.Float32bits(invCount))
+			_ = tr.launch(tr.fnCrossEnt, uint32(cm), 1, 1, 256, 1, 1, 7)
+
+			if doBackward {
+				dxNormSlice := tr.dXNorm + driver.DevicePtr(uint64(mOff*D)*4)
+				if tr.useFastTC && cm >= 32 && cm%32 == 0 && V >= 32 && V%32 == 0 && D >= 32 && D%32 == 0 {
+					tr.castF32ToF16(xFinSlice, tr.dTmpT216, cm*D)
+					tr.castF32ToF16(tr.dLogits, tr.dTmpA16, cm*V)
+					tr.gemmBwdDW(tr.dLogits, tr.dTmpA16, xFinSlice, tr.dTmpT216, tr.lmHead, V, D, cm)
+					tr.gemmBwdDX(tr.dLogits, tr.dTmpA16, tr.lmHead, dxNormSlice, cm, D, V, 0.0)
+				} else {
+					tr.gemm(tr.dLogits, xFinSlice, tr.lmHead.g, V, D, cm, gemmTransA, 1.0)
+					tr.gemm(tr.dLogits, tr.lmHead.w, dxNormSlice, cm, D, V, 0, 0.0)
+				}
 			}
 		}
 	}
@@ -1156,46 +1387,48 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 	if doBackward {
 		tr.rmsNormBwd(tr.dXNorm, tr.dXLast, tr.outputNorm.w, tr.dInvRmsFin, tr.dX, tr.outputNorm.g, M, D, 0)
 
-		fastM := tr.useFastTC && M >= 32 && M%32 == 0
-
 		for l := tr.Cfg.NLayers - 1; l >= 0; l-- {
 			lp := &tr.layers[l]
 			a := &tr.acts[l]
 
-			// --- FFN backward ---
-			var dX16 driver.DevicePtr
-			if tr.useFastTC {
-				dX16 = tr.dTmpA16
-				tr.castF32ToF16(tr.dX, dX16, M*D)
-			}
-			if fastM && tr.useFP16Act {
-				tr.transposeF16(a.ffnAct16, tr.dTmpT216, M, H) // ffnAct^T [H, M]
-				tr.gemmBwdDW(tr.dX, dX16, a.ffnAct, tr.dTmpT216, lp.w2, D, H, M)
+			// --- FFN backward (ZERO TRANSPOSES via hardware ldmatrix.x4.trans NN/NT GEMMs!) ---
+			if fp16ZeroCopy {
+				tr.castF32ToF16(tr.dX, tr.dTmpA16, M*D)
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, a.ffnAct16, lp.w2, D, H, M)
+				tr.gemmBwdDX(0, tr.dTmpA16, lp.w2, tr.dFfnAct, M, H, D, 0.0)
+
+				// Fused SwiGLU Backward -> FP16 dGate16 & dUp16 directly (0 casts, 0 transposes!)
+				mh := uint32(M * H)
+				tr.kargs.Vals[0] = uint64(tr.dFfnAct)
+				tr.kargs.Vals[1] = uint64(a.gate)
+				tr.kargs.Vals[2] = uint64(a.up)
+				tr.kargs.Vals[3] = uint64(tr.dGate16)
+				tr.kargs.Vals[4] = uint64(tr.dUp16)
+				tr.kargs.Vals[5] = uint64(mh)
+				_ = tr.launch(tr.fnSwiGLUBwdF16, (mh+255)/256, 1, 1, 256, 1, 1, 6)
+
+				tr.gemmBwdDW(0, tr.dGate16, 0, a.xNorm2_16, lp.w1, H, D, M)
+				tr.gemmBwdDX(0, tr.dGate16, lp.w1, tr.dXNorm, M, D, H, 0.0)
+				tr.gemmBwdDW(0, tr.dUp16, 0, a.xNorm2_16, lp.w3, H, D, M)
+				tr.gemmBwdDX(0, tr.dUp16, lp.w3, tr.dXNorm, M, D, H, 1.0)
 			} else {
+				var dX16 driver.DevicePtr
+				if tr.useFastTC {
+					dX16 = tr.dTmpA16
+					tr.castF32ToF16(tr.dX, dX16, M*D)
+				}
 				tr.gemm(tr.dX, a.ffnAct, lp.w2.g, D, H, M, gemmTransA, 1.0)
-			}
-			tr.gemmBwdDX(tr.dX, dX16, lp.w2, tr.dFfnAct, M, H, D, 0.0)
+				tr.gemmBwdDX(tr.dX, dX16, lp.w2, tr.dFfnAct, M, H, D, 0.0)
 
-			mh := uint32(M * H)
-			tr.kargs.Vals[0] = uint64(tr.dFfnAct)
-			tr.kargs.Vals[1] = uint64(a.gate)
-			tr.kargs.Vals[2] = uint64(a.up)
-			tr.kargs.Vals[3] = uint64(tr.dGate)
-			tr.kargs.Vals[4] = uint64(tr.dUp)
-			tr.kargs.Vals[5] = uint64(mh)
-			_ = tr.launch(tr.fnSwiGLUBwd, (mh+255)/256, 1, 1, 256, 1, 1, 6)
+				mh := uint32(M * H)
+				tr.kargs.Vals[0] = uint64(tr.dFfnAct)
+				tr.kargs.Vals[1] = uint64(a.gate)
+				tr.kargs.Vals[2] = uint64(a.up)
+				tr.kargs.Vals[3] = uint64(tr.dGate)
+				tr.kargs.Vals[4] = uint64(tr.dUp)
+				tr.kargs.Vals[5] = uint64(mh)
+				_ = tr.launch(tr.fnSwiGLUBwd, (mh+255)/256, 1, 1, 256, 1, 1, 6)
 
-			// Reuse xNorm2^T across BOTH dW1 and dW3!
-			if fastM && tr.useFP16Act {
-				tr.transposeF16(a.xNorm2_16, tr.dTmpT216, M, D) // xNorm2^T [D, M]
-				tr.castF32ToF16(tr.dGate, tr.dTmpA16, M*H)
-				tr.gemmBwdDW(tr.dGate, tr.dTmpA16, a.xNorm2, tr.dTmpT216, lp.w1, H, D, M)
-				tr.gemmBwdDX(tr.dGate, tr.dTmpA16, lp.w1, tr.dXNorm, M, D, H, 0.0)
-
-				tr.castF32ToF16(tr.dUp, tr.dTmpA16, M*H)
-				tr.gemmBwdDW(tr.dUp, tr.dTmpA16, a.xNorm2, tr.dTmpT216, lp.w3, H, D, M)
-				tr.gemmBwdDX(tr.dUp, tr.dTmpA16, lp.w3, tr.dXNorm, M, D, H, 1.0)
-			} else {
 				tr.gemm(tr.dGate, a.xNorm2, lp.w1.g, H, D, M, gemmTransA, 1.0)
 				tr.gemm(tr.dUp, a.xNorm2, lp.w3.g, H, D, M, gemmTransA, 1.0)
 				tr.gemm(tr.dGate, lp.w1.w, tr.dXNorm, M, D, H, 0, 0.0)
@@ -1203,30 +1436,44 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 			}
 			tr.rmsNormBwd(tr.dXNorm, a.xMid, lp.ffnNorm.w, a.invRms2, tr.dX, lp.ffnNorm.g, M, D, 1)
 
-			// --- Attention backward ---
-			if tr.useFastTC {
-				dX16 = tr.dTmpA16
-				tr.castF32ToF16(tr.dX, dX16, M*D)
-			}
-			if fastM && tr.useFP16Act {
-				tr.transposeF16(a.attnOut16, tr.dTmpT216, M, tr.qDim)
-				tr.gemmBwdDW(tr.dX, dX16, a.attnOut, tr.dTmpT216, lp.wo, D, tr.qDim, M)
+			// --- Attention backward (ZERO TRANSPOSES!) ---
+			if fp16ZeroCopy {
+				tr.castF32ToF16(tr.dX, tr.dTmpA16, M*D)
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, a.attnOut16, lp.wo, D, tr.qDim, M)
+				tr.gemmBwdDX(0, tr.dTmpA16, lp.wo, tr.dAttnOut, M, tr.qDim, D, 0.0)
 			} else {
+				var dX16 driver.DevicePtr
+				if tr.useFastTC {
+					dX16 = tr.dTmpA16
+					tr.castF32ToF16(tr.dX, dX16, M*D)
+				}
 				tr.gemm(tr.dX, a.attnOut, lp.wo.g, D, tr.qDim, M, gemmTransA, 1.0)
+				tr.gemmBwdDX(tr.dX, dX16, lp.wo, tr.dAttnOut, M, tr.qDim, D, 0.0)
 			}
-			tr.gemmBwdDX(tr.dX, dX16, lp.wo, tr.dAttnOut, M, tr.qDim, D, 0.0)
 
 			if tr.useFA2 {
 				_ = driver.MemsetD32Async(tr.dQ, 0, uint64(M*tr.qDim), tr.stream)
-				tr.kargs.Vals[0] = uint64(a.attnOut)
-				tr.kargs.Vals[1] = uint64(tr.dAttnOut)
-				tr.kargs.Vals[2] = uint64(tr.dAttnD)
-				tr.kargs.Vals[3] = uint64(uint32(T))
-				tr.kargs.Vals[4] = uint64(uint32(tr.Cfg.NHeads))
-				tr.kargs.Vals[5] = uint64(64)
-				_ = tr.launch(tr.fnFA2BwdPre, uint32(T), uint32(B*tr.Cfg.NHeads), 1, 32, 1, 1, 6)
-
-				tr.castF32ToF16(tr.dAttnOut, tr.dTmpA16, M*tr.qDim)
+				if tr.useFP16Act {
+					// Fused D = sum(dO * O_f16) + cast(dO -> dTmpA16) in 1 kernel!
+					tr.kargs.Vals[0] = uint64(a.attnOut16)
+					tr.kargs.Vals[1] = uint64(tr.dAttnOut)
+					tr.kargs.Vals[2] = uint64(tr.dTmpA16)
+					tr.kargs.Vals[3] = uint64(tr.dAttnD)
+					tr.kargs.Vals[4] = uint64(uint32(T))
+					tr.kargs.Vals[5] = uint64(uint32(tr.Cfg.NHeads))
+					tr.kargs.Vals[6] = uint64(64)
+					_ = tr.launch(tr.fnFA2BwdPreF16, uint32(T), uint32(B*tr.Cfg.NHeads), 1, 32, 1, 1, 7)
+				} else {
+					tr.kargs.Vals[0] = uint64(a.attnOut)
+					tr.kargs.Vals[1] = uint64(tr.dAttnOut)
+					tr.kargs.Vals[2] = uint64(tr.dAttnD)
+					tr.kargs.Vals[3] = uint64(uint32(T))
+					tr.kargs.Vals[4] = uint64(uint32(tr.Cfg.NHeads))
+					tr.kargs.Vals[5] = uint64(64)
+					_ = tr.launch(tr.fnFA2BwdPre, uint32(T), uint32(B*tr.Cfg.NHeads), 1, 32, 1, 1, 6)
+					tr.castF32ToF16(tr.dAttnOut, tr.dTmpA16, M*tr.qDim)
+				}
+				// 4-Warp Bc=64 Zero-Atomic KV-Outer FlashAttention-2 TC Backward!
 				tr.kargs.Vals[0] = uint64(a.q16)
 				tr.kargs.Vals[1] = uint64(a.k16)
 				tr.kargs.Vals[2] = uint64(a.v16)
@@ -1241,7 +1488,7 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 				tr.kargs.Vals[11] = uint64(uint32(tr.Cfg.NHeads))
 				tr.kargs.Vals[12] = uint64(uint32(tr.Cfg.NKVHeads))
 				tr.kargs.Vals[13] = uint64(math.Float32bits(attnScale))
-				_ = tr.launch(tr.fnFA2Bwd64, uint32((T+31)/32), uint32(B*tr.Cfg.NKVHeads), 1, 64, 1, 1, 14)
+				_ = tr.launch(tr.fnFA2Bwd64, uint32((T+63)/64), uint32(B*tr.Cfg.NKVHeads), 1, 128, 1, 1, 14)
 			} else {
 				_ = driver.MemsetD32Async(tr.dK, 0, uint64(M*tr.kvDim), tr.stream)
 				_ = driver.MemsetD32Async(tr.dV, 0, uint64(M*tr.kvDim), tr.stream)
@@ -1263,24 +1510,22 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 				_ = tr.launch(tr.fnAttnBwd, uint32(T), uint32(B*tr.Cfg.NHeads), 1, 32, 1, 1, 15)
 			}
 
-			tr.rope(tr.dQ, M, T, tr.Cfg.NHeads, -1.0)
-			tr.rope(tr.dK, M, T, tr.Cfg.NKVHeads, -1.0)
+			// Q, K, V Backward: Fused RoPE(-1)->F16 + ZERO-TRANSPOSE NN/NT GEMMs!
+			if fp16ZeroCopy {
+				tr.ropeF32ToF16(tr.dQ, tr.dTmpA16, M, T, tr.Cfg.NHeads, -1.0)
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, a.xNorm1_16, lp.wq, tr.qDim, D, M)
+				tr.gemmBwdDX(0, tr.dTmpA16, lp.wq, tr.dXNorm, M, D, tr.qDim, 0.0)
 
-			// Reuse xNorm1^T across ALL THREE Q, K, V projections!
-			if fastM && tr.useFP16Act {
-				tr.transposeF16(a.xNorm1_16, tr.dTmpT216, M, D)
-				tr.castF32ToF16(tr.dQ, tr.dTmpA16, M*tr.qDim)
-				tr.gemmBwdDW(tr.dQ, tr.dTmpA16, a.xNorm1, tr.dTmpT216, lp.wq, tr.qDim, D, M)
-				tr.gemmBwdDX(tr.dQ, tr.dTmpA16, lp.wq, tr.dXNorm, M, D, tr.qDim, 0.0)
-
-				tr.castF32ToF16(tr.dK, tr.dTmpA16, M*tr.kvDim)
-				tr.gemmBwdDW(tr.dK, tr.dTmpA16, a.xNorm1, tr.dTmpT216, lp.wk, tr.kvDim, D, M)
-				tr.gemmBwdDX(tr.dK, tr.dTmpA16, lp.wk, tr.dXNorm, M, D, tr.kvDim, 1.0)
+				tr.ropeF32ToF16(tr.dK, tr.dTmpA16, M, T, tr.Cfg.NKVHeads, -1.0)
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, a.xNorm1_16, lp.wk, tr.kvDim, D, M)
+				tr.gemmBwdDX(0, tr.dTmpA16, lp.wk, tr.dXNorm, M, D, tr.kvDim, 1.0)
 
 				tr.castF32ToF16(tr.dV, tr.dTmpA16, M*tr.kvDim)
-				tr.gemmBwdDW(tr.dV, tr.dTmpA16, a.xNorm1, tr.dTmpT216, lp.wv, tr.kvDim, D, M)
-				tr.gemmBwdDX(tr.dV, tr.dTmpA16, lp.wv, tr.dXNorm, M, D, tr.kvDim, 1.0)
+				tr.gemmBwdDW(0, tr.dTmpA16, 0, a.xNorm1_16, lp.wv, tr.kvDim, D, M)
+				tr.gemmBwdDX(0, tr.dTmpA16, lp.wv, tr.dXNorm, M, D, tr.kvDim, 1.0)
 			} else {
+				tr.rope(tr.dQ, M, T, tr.Cfg.NHeads, -1.0)
+				tr.rope(tr.dK, M, T, tr.Cfg.NKVHeads, -1.0)
 				tr.gemm(tr.dQ, a.xNorm1, lp.wq.g, tr.qDim, D, M, gemmTransA, 1.0)
 				tr.gemm(tr.dK, a.xNorm1, lp.wk.g, tr.kvDim, D, M, gemmTransA, 1.0)
 				tr.gemm(tr.dV, a.xNorm1, lp.wv.g, tr.kvDim, D, M, gemmTransA, 1.0)
@@ -1299,20 +1544,6 @@ func (tr *Trainer) runForwardBackward(tokens []uint32, targets []int32, B, T int
 		tr.kargs.Vals[4] = uint64(uint32(D))
 		_ = tr.launch(tr.fnEmbedBwd, uint32(M), 1, 1, 256, 1, 1, 5)
 	}
-
-	// Copy per-token losses to host and average over validCount
-	losses := make([]float32, M)
-	if err := driver.StreamSynchronize(tr.stream); err != nil {
-		return 0, fmt.Errorf("cuda/train: StreamSynchronize: %w", err)
-	}
-	if err := driver.MemcpyDtoH(unsafe.Pointer(&losses[0]), tr.dLoss, uint64(M)*4); err != nil {
-		return 0, err
-	}
-	var sumLoss float64
-	for _, v := range losses {
-		sumLoss += float64(v)
-	}
-	return float32(sumLoss / float64(validCount)), nil
 }
 
 // LearningRate computes the cosine-annealing + linear-warmup schedule for 1-based step.
