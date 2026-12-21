@@ -58,6 +58,7 @@ var AllTrainKernelNames = []string{
 	"train_ce_fwd_bwd_f16_inplace",
 	"train_adamw_v4_fp16",
 	"train_adamw_v4_fp16_ptr",
+	"train_init_weights_f32",
 }
 
 // BuildTrainModule synthesizes the standalone pure-PTX CUDA training module for from-scratch
@@ -126,6 +127,7 @@ func BuildTrainModule(targetSM int) string {
 	EmitTrainLab4CrossEntropyOnlineF16InPlace(&b, "train_ce_fwd_bwd_f16_inplace")
 	EmitTrainLabAdamWV4FP16(&b, "train_adamw_v4_fp16")
 	EmitTrainLab4AdamWV4FP16Ptr(&b, "train_adamw_v4_fp16_ptr")
+	EmitTrainLab4InitWeightsF32(&b, "train_init_weights_f32")
 	return b.String()
 }
 

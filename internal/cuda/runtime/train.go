@@ -1,18 +1,89 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
+	"sync"
 	"time"
 	"unsafe"
 
+	"github.com/cdlus/infer/internal/cache"
 	"github.com/cdlus/infer/internal/cuda/driver"
 	"github.com/cdlus/infer/internal/cuda/ptx"
 	"github.com/cdlus/infer/internal/gguf"
 	"github.com/cdlus/infer/internal/tokenizer"
 )
+
+var (
+	trainCubinMu    sync.Mutex
+	trainCubinCache = map[string][]byte{}
+)
+
+// loadTrainModuleCached loads the compiled CUDA training module from in-process RAM or
+// persistent SHA-256 CUBIN disk cache (~1-15ms warm, zero nvcc!), falling back to cuLink JIT on miss.
+func loadTrainModuleCached(sm int, ptxSrc string) (driver.Module, error) {
+	drvVer := driver.DriverVersion()
+	sum := sha256.Sum256([]byte(ptxSrc))
+	key := fmt.Sprintf("cuda_train_sm%d_drv%d_%s", sm, drvVer, hex.EncodeToString(sum[:8]))
+
+	noCache := os.Getenv("GO_INFER_NO_CACHE") != ""
+	if !noCache {
+		trainCubinMu.Lock()
+		cubin := trainCubinCache[key]
+		trainCubinMu.Unlock()
+		if len(cubin) > 0 {
+			if mod, err := driver.LoadModuleCUBIN(cubin); err == nil {
+				return mod, nil
+			}
+		}
+	}
+
+	var cachePath string
+	if !noCache {
+		if dir := cache.DefaultDir(); dir != "" {
+			cachePath = filepath.Join(dir, key+".cubin")
+		}
+	}
+	if cachePath != "" {
+		if cubin, err := os.ReadFile(cachePath); err == nil && len(cubin) > 0 {
+			if mod, err := driver.LoadModuleCUBIN(cubin); err == nil {
+				trainCubinMu.Lock()
+				trainCubinCache[key] = cubin
+				trainCubinMu.Unlock()
+				return mod, nil
+			}
+			_ = os.Remove(cachePath)
+		}
+	}
+	if !noCache && driver.SupportsLinkCUBIN() {
+		if cubin, _, err := driver.CompilePTXToCUBIN(ptxSrc); err == nil && len(cubin) > 0 {
+			if mod, err := driver.LoadModuleCUBIN(cubin); err == nil {
+				trainCubinMu.Lock()
+				trainCubinCache[key] = cubin
+				trainCubinMu.Unlock()
+				if cachePath != "" {
+					_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
+					tmp := fmt.Sprintf("%s.tmp.%d", cachePath, os.Getpid())
+					if werr := os.WriteFile(tmp, cubin, 0o644); werr == nil {
+						_ = os.Rename(tmp, cachePath)
+					}
+				}
+				return mod, nil
+			}
+		}
+	}
+	mod, buildLog, err := driver.LoadModulePTX(ptxSrc)
+	if err != nil {
+		return 0, fmt.Errorf("cuda/train: PTX JIT failed: %w\n%s", err, buildLog)
+	}
+	return mod, nil
+}
 
 // TrainConfig specifies architecture and optimization hyperparameters for from-scratch
 // pure-Go CUDA Transformer pretraining (Llama / Qwen2-style: RMSNorm, RoPE, GQA, SwiGLU).
@@ -266,6 +337,7 @@ type Trainer struct {
 	fnAdamW          driver.Function
 	fnAdamWV4F16     driver.Function
 	fnAdamWV4F16Ptr  driver.Function
+	fnInitWeights    driver.Function
 
 	// Fast-path flags
 	useFastTC     bool    // true when UseTensorCores && swizzled ldmatrix.x4 GEMM eligible
@@ -287,12 +359,17 @@ type Trainer struct {
 	graphInvCount float32
 	disableGraphs bool
 
-	// Trainable parameters
-	params     []*trainParam
-	tokEmb     *trainParam
-	outputNorm *trainParam
-	lmHead     *trainParam // aliases tokEmb if TieEmbeddings == true
-	layers     []trainLayerParams
+	// Trainable parameters & contiguous slabs (3 cuMemAlloc total instead of ~500!)
+	params      []*trainParam
+	tokEmb      *trainParam
+	outputNorm  *trainParam
+	lmHead      *trainParam // aliases tokEmb if TieEmbeddings == true
+	layers      []trainLayerParams
+	dWeightSlab driver.DevicePtr
+	dGradSlab   driver.DevicePtr
+	gradSlabU32 uint64
+	dOptSlab    driver.DevicePtr
+	dActSlab    driver.DevicePtr
 
 	// Activations & scratch
 	qDim     int
@@ -432,77 +509,144 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		}
 	}()
 
-	// 1. Synthesize & JIT-compile pure-PTX training module
+	// 1. Load cached CUBIN or JIT-compile pure-PTX training module (zero nvcc!)
 	src := ptx.BuildTrainModule(info.SMVersion())
-	mod, buildLog, err := driver.LoadModulePTX(src)
+	mod, err := loadTrainModuleCached(info.SMVersion(), src)
 	if err != nil {
-		return nil, fmt.Errorf("cuda/train: PTX JIT failed: %w\n%s", err, buildLog)
+		return nil, err
 	}
 	tr.mod = mod
 	if err := tr.resolveKernels(); err != nil {
 		return nil, err
 	}
 
-	// 2. Initialize RoPE tables
+	// 2. Initialize RoPE tables (async upload on tr.stream)
 	if err := tr.initRoPE(); err != nil {
 		return nil, err
 	}
 
-	// 3. Allocate & initialize all model parameters (weights, FP16 shadows, grads, AdamW m & v)
-	rng := rand.New(rand.NewSource(int64(cfg.Seed)))
+	// 3. Slab-allocate & GPU-initialize all model parameters (Philox-4x32 on GPU, 3 cuMemAllocs total!)
 	residScale := float32(0.02 / math.Sqrt(float64(2*cfg.NLayers)))
-
-	if tr.tokEmb, err = tr.addParam("token_embd.weight", []uint64{uint64(cfg.Dim), uint64(cfg.VocabSize)}, true, rng, 0.02, false); err != nil {
-		return nil, err
+	type paramInitSpec struct {
+		dst   **trainParam
+		name  string
+		dims  []uint64
+		decay bool
+		std   float32
+		ones  bool
 	}
+	specs := make([]paramInitSpec, 0, 2+cfg.NLayers*9+1)
+	specs = append(specs, paramInitSpec{&tr.tokEmb, "token_embd.weight", []uint64{uint64(cfg.Dim), uint64(cfg.VocabSize)}, true, 0.02, false})
 	tr.layers = make([]trainLayerParams, cfg.NLayers)
 	for l := 0; l < cfg.NLayers; l++ {
 		pfx := fmt.Sprintf("blk.%d.", l)
 		lp := &tr.layers[l]
-		if lp.attnNorm, err = tr.addParam(pfx+"attn_norm.weight", []uint64{uint64(cfg.Dim)}, false, rng, 0, true); err != nil {
-			return nil, err
-		}
-		if lp.wq, err = tr.addParam(pfx+"attn_q.weight", []uint64{uint64(cfg.Dim), uint64(tr.qDim)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
-		if lp.wk, err = tr.addParam(pfx+"attn_k.weight", []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
-		if lp.wv, err = tr.addParam(pfx+"attn_v.weight", []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
-		if lp.wo, err = tr.addParam(pfx+"attn_output.weight", []uint64{uint64(tr.qDim), uint64(cfg.Dim)}, true, rng, residScale, false); err != nil {
-			return nil, err
-		}
-		if lp.ffnNorm, err = tr.addParam(pfx+"ffn_norm.weight", []uint64{uint64(cfg.Dim)}, false, rng, 0, true); err != nil {
-			return nil, err
-		}
-		if lp.w1, err = tr.addParam(pfx+"ffn_gate.weight", []uint64{uint64(cfg.Dim), uint64(cfg.HiddenDim)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
-		if lp.w3, err = tr.addParam(pfx+"ffn_up.weight", []uint64{uint64(cfg.Dim), uint64(cfg.HiddenDim)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
-		if lp.w2, err = tr.addParam(pfx+"ffn_down.weight", []uint64{uint64(cfg.HiddenDim), uint64(cfg.Dim)}, true, rng, residScale, false); err != nil {
-			return nil, err
-		}
+		specs = append(specs,
+			paramInitSpec{&lp.attnNorm, pfx + "attn_norm.weight", []uint64{uint64(cfg.Dim)}, false, 0, true},
+			paramInitSpec{&lp.wq, pfx + "attn_q.weight", []uint64{uint64(cfg.Dim), uint64(tr.qDim)}, true, 0.02, false},
+			paramInitSpec{&lp.wk, pfx + "attn_k.weight", []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, true, 0.02, false},
+			paramInitSpec{&lp.wv, pfx + "attn_v.weight", []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, true, 0.02, false},
+			paramInitSpec{&lp.wo, pfx + "attn_output.weight", []uint64{uint64(tr.qDim), uint64(cfg.Dim)}, true, residScale, false},
+			paramInitSpec{&lp.ffnNorm, pfx + "ffn_norm.weight", []uint64{uint64(cfg.Dim)}, false, 0, true},
+			paramInitSpec{&lp.w1, pfx + "ffn_gate.weight", []uint64{uint64(cfg.Dim), uint64(cfg.HiddenDim)}, true, 0.02, false},
+			paramInitSpec{&lp.w3, pfx + "ffn_up.weight", []uint64{uint64(cfg.Dim), uint64(cfg.HiddenDim)}, true, 0.02, false},
+			paramInitSpec{&lp.w2, pfx + "ffn_down.weight", []uint64{uint64(cfg.HiddenDim), uint64(cfg.Dim)}, true, residScale, false},
+		)
 	}
-	if tr.outputNorm, err = tr.addParam("output_norm.weight", []uint64{uint64(cfg.Dim)}, false, rng, 0, true); err != nil {
+	specs = append(specs, paramInitSpec{&tr.outputNorm, "output_norm.weight", []uint64{uint64(cfg.Dim)}, false, 0, true})
+	if !cfg.TieEmbeddings {
+		specs = append(specs, paramInitSpec{&tr.lmHead, "output.weight", []uint64{uint64(cfg.Dim), uint64(cfg.VocabSize)}, true, 0.02, false})
+	}
+
+	align256 := func(b uint64) uint64 { return (b + 255) &^ 255 }
+	type paramOffsets struct {
+		wOff, w16Off, gOff, mOff, vOff uint64
+		hasW16                         bool
+		n                              int
+	}
+	offs := make([]paramOffsets, len(specs))
+	var wBytes, gBytes, optBytes uint64
+	for i, sp := range specs {
+		n := 1
+		for _, d := range sp.dims {
+			n *= int(d)
+		}
+		nb4 := align256(uint64(n) * 4)
+		o := paramOffsets{n: n, wOff: wBytes, gOff: gBytes, mOff: optBytes}
+		wBytes += nb4
+		gBytes += nb4
+		optBytes += nb4
+		o.vOff = optBytes
+		optBytes += nb4
+		skipW16 := tr.useFP16Full && (sp.name == "token_embd.weight" || sp.name == "output.weight" ||
+			(len(sp.name) > 15 && sp.name[len(sp.name)-15:] == "ffn_down.weight"))
+		if tr.useFastTC && !skipW16 && len(sp.dims) == 2 {
+			o.hasW16 = true
+			o.w16Off = wBytes
+			wBytes += align256(uint64(n) * 2)
+		}
+		offs[i] = o
+	}
+	if tr.dWeightSlab, err = tr.alloc(wBytes); err != nil {
 		return nil, err
+	}
+	if tr.dGradSlab, err = tr.alloc(gBytes); err != nil {
+		return nil, err
+	}
+	tr.gradSlabU32 = gBytes / 4
+	if tr.dOptSlab, err = tr.alloc(optBytes); err != nil {
+		return nil, err
+	}
+	// Single-call async zero of all gradients & AdamW states!
+	_ = driver.MemsetD32Async(tr.dGradSlab, 0, tr.gradSlabU32, tr.stream)
+	_ = driver.MemsetD32Async(tr.dOptSlab, 0, optBytes/4, tr.stream)
+
+	for i, sp := range specs {
+		o := offs[i]
+		tp := &trainParam{
+			name:     sp.name,
+			dims:     sp.dims,
+			numElems: o.n,
+			decay:    sp.decay,
+			w:        tr.dWeightSlab + driver.DevicePtr(o.wOff),
+			g:        tr.dGradSlab + driver.DevicePtr(o.gOff),
+			m:        tr.dOptSlab + driver.DevicePtr(o.mOff),
+			v:        tr.dOptSlab + driver.DevicePtr(o.vOff),
+		}
+		if o.hasW16 {
+			tp.w16 = tr.dWeightSlab + driver.DevicePtr(o.w16Off)
+		}
+		*sp.dst = tp
+		tr.params = append(tr.params, tp)
+		tr.TotalParams += int64(o.n)
+
+		// Deterministic GPU Philox-4x32 + Box-Muller initialization (fused w + w16!)
+		fillVal := float32(0.0)
+		if sp.ones {
+			fillVal = 1.0
+		}
+		pSeed := uint32(cfg.Seed) ^ (uint32(i+1) * 0x9e3779b9)
+		tr.kargs.Vals[0] = uint64(tp.w)
+		tr.kargs.Vals[1] = uint64(tp.w16)
+		tr.kargs.Vals[2] = uint64(uint32(o.n))
+		tr.kargs.Vals[3] = uint64(pSeed)
+		tr.kargs.Vals[4] = uint64(math.Float32bits(sp.std))
+		tr.kargs.Vals[5] = uint64(math.Float32bits(fillVal))
+		blocks := uint32(((o.n+3)/4 + 255) / 256)
+		if blocks == 0 {
+			blocks = 1
+		}
+		_ = tr.launch(tr.fnInitWeights, blocks, 1, 1, 256, 1, 1, 6)
 	}
 	if cfg.TieEmbeddings {
 		tr.lmHead = tr.tokEmb
-	} else {
-		if tr.lmHead, err = tr.addParam("output.weight", []uint64{uint64(cfg.Dim), uint64(cfg.VocabSize)}, true, rng, 0.02, false); err != nil {
-			return nil, err
-		}
 	}
 
 	// 4. Allocate forward activation cache & backward scratch
 	if err := tr.allocActivations(); err != nil {
 		return nil, err
 	}
-	if err := driver.CtxSynchronize(); err != nil {
+	if err := driver.StreamSynchronize(tr.stream); err != nil {
 		return nil, err
 	}
 
@@ -579,78 +723,6 @@ func (tr *Trainer) allocF16(elems int) (driver.DevicePtr, error) {
 	return tr.alloc(uint64(elems) * 2)
 }
 
-func (tr *Trainer) addParam(name string, dims []uint64, decay bool, rng *rand.Rand, std float32, ones bool) (*trainParam, error) {
-	n := 1
-	for _, d := range dims {
-		n *= int(d)
-	}
-	bytes := uint64(n) * 4
-	w, err := tr.alloc(bytes)
-	if err != nil {
-		return nil, err
-	}
-	var w16 driver.DevicePtr
-	// v5 hybrid memory optimization: skip persistent FP16 shadows on embedding/lmHead and ffn_down (w2),
-	// casting them on-the-fly into per-phase pooled scratch -> beats torch.compile on BOTH VRAM and speed!
-	skipW16 := tr.useFP16Full && (name == "token_embd.weight" || name == "output.weight" ||
-		(len(name) > 15 && name[len(name)-15:] == "ffn_down.weight"))
-	if tr.useFastTC && !skipW16 && len(dims) == 2 {
-		if w16, err = tr.allocF16(n); err != nil {
-			return nil, err
-		}
-	}
-	g, err := tr.alloc(bytes)
-	if err != nil {
-		return nil, err
-	}
-	m, err := tr.alloc(bytes)
-	if err != nil {
-		return nil, err
-	}
-	v, err := tr.alloc(bytes)
-	if err != nil {
-		return nil, err
-	}
-
-	host := make([]float32, n)
-	if ones {
-		for i := range host {
-			host[i] = 1.0
-		}
-	} else {
-		for i := range host {
-			host[i] = float32(rng.NormFloat64()) * std
-		}
-	}
-	if err := driver.MemcpyHtoDAsync(w, unsafe.Pointer(&host[0]), bytes, tr.stream); err != nil {
-		return nil, err
-	}
-	if w16 != 0 {
-		tr.castF32ToF16(w, w16, n)
-	}
-	if err := driver.StreamSynchronize(tr.stream); err != nil {
-		return nil, err
-	}
-	_ = driver.MemsetD32Async(g, 0, uint64(n), tr.stream)
-	_ = driver.MemsetD32Async(m, 0, uint64(n), tr.stream)
-	_ = driver.MemsetD32Async(v, 0, uint64(n), tr.stream)
-
-	tp := &trainParam{
-		name:     name,
-		dims:     dims,
-		numElems: n,
-		decay:    decay,
-		w:        w,
-		w16:      w16,
-		g:        g,
-		m:        m,
-		v:        v,
-	}
-	tr.params = append(tr.params, tp)
-	tr.TotalParams += int64(n)
-	return tp, nil
-}
-
 func (tr *Trainer) resolveKernels() error {
 	get := func(name string, dst *driver.Function) error {
 		fn, err := driver.GetFunction(tr.mod, name)
@@ -714,6 +786,7 @@ func (tr *Trainer) resolveKernels() error {
 		{"train_adamw_step", &tr.fnAdamW},
 		{"train_adamw_v4_fp16", &tr.fnAdamWV4F16},
 		{"train_adamw_v4_fp16_ptr", &tr.fnAdamWV4F16Ptr},
+		{"train_init_weights_f32", &tr.fnInitWeights},
 	}
 	for _, p := range pairs {
 		if err := get(p.name, p.dst); err != nil {
@@ -764,6 +837,131 @@ func (tr *Trainer) allocActivations() error {
 	V := tr.Cfg.VocabSize
 	var err error
 
+	if tr.useFP16Full {
+		// Slab-allocate ALL persistent activations & small buffers in ONE cuMemAlloc (instead of ~140!)
+		align256 := func(b uint64) uint64 { return (b + 255) &^ 255 }
+		var actOff uint64
+		sub := func(bytes uint64) uint64 {
+			o := actOff
+			actOff += align256(bytes)
+			return o
+		}
+		tokOff := sub(uint64(M) * 4)
+		tgtOff := sub(uint64(M) * 4)
+		lossOff := sub(uint64(M) * 4)
+		normSqOff := sub(4)
+		adamScOff := sub(16)
+		xLastOff := sub(uint64(M*D) * 2)
+		xFinNormOff := sub(uint64(M*D) * 2)
+		invFinOff := sub(uint64(M) * 4)
+		dXOff := sub(uint64(M*D) * 2)
+		dXNormOff := sub(uint64(M*D) * 2)
+		dAttnDOff := sub(uint64(M*tr.Cfg.NHeads) * 4)
+
+		type layerOffs struct {
+			xIn16, inv1, q16, k16, v16, attn16, lse, xMid16, inv2, gate16, up16 uint64
+		}
+		lOffs := make([]layerOffs, tr.Cfg.NLayers)
+		for l := 0; l < tr.Cfg.NLayers; l++ {
+			lOffs[l] = layerOffs{
+				xIn16:  sub(uint64(M*D) * 2),
+				inv1:   sub(uint64(M) * 4),
+				q16:    sub(uint64(M*tr.qDim) * 2),
+				k16:    sub(uint64(M*tr.kvDim) * 2),
+				v16:    sub(uint64(M*tr.kvDim) * 2),
+				attn16: sub(uint64(M*tr.qDim) * 2),
+				lse:    sub(uint64(M*tr.Cfg.NHeads) * 4),
+				xMid16: sub(uint64(M*D) * 2),
+				inv2:   sub(uint64(M) * 4),
+				gate16: sub(uint64(M*H) * 2),
+				up16:   sub(uint64(M*H) * 2),
+			}
+		}
+		if tr.dActSlab, err = tr.alloc(actOff); err != nil {
+			return err
+		}
+		ab := tr.dActSlab
+		tr.dTokens = ab + driver.DevicePtr(tokOff)
+		tr.dTargets = ab + driver.DevicePtr(tgtOff)
+		tr.dLoss = ab + driver.DevicePtr(lossOff)
+		tr.dNormSq = ab + driver.DevicePtr(normSqOff)
+		tr.dAdamScalars = ab + driver.DevicePtr(adamScOff)
+		tr.dXLast16 = ab + driver.DevicePtr(xLastOff)
+		tr.dXFinalNorm16 = ab + driver.DevicePtr(xFinNormOff)
+		tr.dInvRmsFin = ab + driver.DevicePtr(invFinOff)
+		tr.dX16 = ab + driver.DevicePtr(dXOff)
+		tr.dXNorm16 = ab + driver.DevicePtr(dXNormOff)
+		tr.dAttnD = ab + driver.DevicePtr(dAttnDOff)
+
+		tr.acts = make([]trainLayerAct, tr.Cfg.NLayers)
+		for l := 0; l < tr.Cfg.NLayers; l++ {
+			lo := lOffs[l]
+			tr.acts[l] = trainLayerAct{
+				xIn16:     ab + driver.DevicePtr(lo.xIn16),
+				invRms1:   ab + driver.DevicePtr(lo.inv1),
+				q16:       ab + driver.DevicePtr(lo.q16),
+				k16:       ab + driver.DevicePtr(lo.k16),
+				v16:       ab + driver.DevicePtr(lo.v16),
+				attnOut16: ab + driver.DevicePtr(lo.attn16),
+				lse:       ab + driver.DevicePtr(lo.lse),
+				xMid16:    ab + driver.DevicePtr(lo.xMid16),
+				invRms2:   ab + driver.DevicePtr(lo.inv2),
+				gate16:    ab + driver.DevicePtr(lo.gate16),
+				up16:      ab + driver.DevicePtr(lo.up16),
+			}
+		}
+
+		// v5 Unified Static Scratch Memory Pool (TorchInductor-style lifetime aliasing, 0.00ms overhead!)
+		szNorm := align256(uint64(M*D) * 2)
+		szMH16 := align256(uint64(M*H) * 2)
+		szSlot0 := szMH16
+		if szNorm > szSlot0 {
+			szSlot0 = szNorm
+		}
+		szCE := align256(uint64(tr.ceChunkM*V) * 2)
+		szLmW := align256(uint64(V*D) * 2)
+		phaseCE := szCE + szLmW
+
+		offGate := szSlot0
+		offUp := offGate + szMH16
+		offTmpW := offUp + szMH16
+		szLayerW := align256(uint64(max(H*D, max(tr.qDim*D, tr.kvDim*D))) * 2)
+		phaseFFN := offTmpW + szLayerW
+
+		offDQ := szNorm
+		offDK := offDQ + align256(uint64(M*tr.qDim)*4)
+		offDV := offDK + align256(uint64(M*tr.kvDim)*4)
+		offDAttnOut := offDV + align256(uint64(M*tr.kvDim)*4)
+		offDTmpA := offDAttnOut + align256(uint64(M*tr.qDim)*2)
+		phaseAttn := offDTmpA + align256(uint64(max(M*tr.qDim, M*tr.kvDim))*2)
+
+		poolBytes := phaseCE
+		if phaseFFN > poolBytes {
+			poolBytes = phaseFFN
+		}
+		if phaseAttn > poolBytes {
+			poolBytes = phaseAttn
+		}
+
+		if tr.dScratchPool, err = tr.alloc(poolBytes); err != nil {
+			return err
+		}
+		base := tr.dScratchPool
+		tr.tmpNorm16 = base
+		tr.dFfnAct16 = base
+		tr.dLogits16 = base
+		tr.dTmpW16CE = base + driver.DevicePtr(szCE)
+		tr.dGate16 = base + driver.DevicePtr(offGate)
+		tr.dUp16 = base + driver.DevicePtr(offUp)
+		tr.dTmpW16 = base + driver.DevicePtr(offTmpW)
+		tr.dQ = base + driver.DevicePtr(offDQ)
+		tr.dK = base + driver.DevicePtr(offDK)
+		tr.dV = base + driver.DevicePtr(offDV)
+		tr.dAttnOut16 = base + driver.DevicePtr(offDAttnOut)
+		tr.dTmpA16 = base + driver.DevicePtr(offDTmpA)
+		return nil
+	}
+
 	if tr.dTokens, err = tr.alloc(uint64(M) * 4); err != nil {
 		return err
 	}
@@ -783,24 +981,16 @@ func (tr *Trainer) allocActivations() error {
 	tr.acts = make([]trainLayerAct, tr.Cfg.NLayers)
 	for l := 0; l < tr.Cfg.NLayers; l++ {
 		a := &tr.acts[l]
-		if tr.useFP16Full {
-			if a.xIn16, err = tr.allocF16(M * D); err != nil {
+		if a.xIn, err = tr.allocF32(M * D); err != nil {
+			return err
+		}
+		if tr.useFP16Act {
+			if a.xNorm1_16, err = tr.allocF16(M * D); err != nil {
 				return err
 			}
-			// v5: xNorm1_16, xNorm2_16, and ffnAct16 are NOT saved per-layer!
-			// Recomputed on-the-fly in backward into pooled tmpNorm16 / dFfnAct16 (-168 to -240 MiB VRAM!).
 		} else {
-			if a.xIn, err = tr.allocF32(M * D); err != nil {
+			if a.xNorm1, err = tr.allocF32(M * D); err != nil {
 				return err
-			}
-			if tr.useFP16Act {
-				if a.xNorm1_16, err = tr.allocF16(M * D); err != nil {
-					return err
-				}
-			} else {
-				if a.xNorm1, err = tr.allocF32(M * D); err != nil {
-					return err
-				}
 			}
 		}
 		if a.invRms1, err = tr.allocF32(M); err != nil {
@@ -840,132 +1030,36 @@ func (tr *Trainer) allocActivations() error {
 		if a.lse, err = tr.allocF32(M * tr.Cfg.NHeads); err != nil {
 			return err
 		}
-		if tr.useFP16Full {
-			if a.xMid16, err = tr.allocF16(M * D); err != nil {
+		if a.xMid, err = tr.allocF32(M * D); err != nil {
+			return err
+		}
+		if tr.useFP16Act {
+			if a.xNorm2_16, err = tr.allocF16(M * D); err != nil {
 				return err
 			}
 		} else {
-			if a.xMid, err = tr.allocF32(M * D); err != nil {
+			if a.xNorm2, err = tr.allocF32(M * D); err != nil {
 				return err
-			}
-			if tr.useFP16Act {
-				if a.xNorm2_16, err = tr.allocF16(M * D); err != nil {
-					return err
-				}
-			} else {
-				if a.xNorm2, err = tr.allocF32(M * D); err != nil {
-					return err
-				}
 			}
 		}
 		if a.invRms2, err = tr.allocF32(M); err != nil {
 			return err
 		}
-		if tr.useFP16Full {
-			if a.gate16, err = tr.allocF16(M * H); err != nil {
-				return err
-			}
-			if a.up16, err = tr.allocF16(M * H); err != nil {
+		if a.gate, err = tr.allocF32(M * H); err != nil {
+			return err
+		}
+		if a.up, err = tr.allocF32(M * H); err != nil {
+			return err
+		}
+		if tr.useFP16Act {
+			if a.ffnAct16, err = tr.allocF16(M * H); err != nil {
 				return err
 			}
 		} else {
-			if a.gate, err = tr.allocF32(M * H); err != nil {
+			if a.ffnAct, err = tr.allocF32(M * H); err != nil {
 				return err
 			}
-			if a.up, err = tr.allocF32(M * H); err != nil {
-				return err
-			}
-			if tr.useFP16Act {
-				if a.ffnAct16, err = tr.allocF16(M * H); err != nil {
-					return err
-				}
-			} else {
-				if a.ffnAct, err = tr.allocF32(M * H); err != nil {
-					return err
-				}
-			}
 		}
-	}
-
-	if tr.useFP16Full {
-		if tr.dXLast16, err = tr.allocF16(M * D); err != nil {
-			return err
-		}
-		if tr.dXFinalNorm16, err = tr.allocF16(M * D); err != nil {
-			return err
-		}
-		if tr.dInvRmsFin, err = tr.allocF32(M); err != nil {
-			return err
-		}
-		if tr.dX16, err = tr.allocF16(M * D); err != nil {
-			return err
-		}
-		if tr.dXNorm16, err = tr.allocF16(M * D); err != nil {
-			return err
-		}
-		if tr.dAttnD, err = tr.allocF32(M * tr.Cfg.NHeads); err != nil {
-			return err
-		}
-
-		// v5 Unified Static Scratch Memory Pool (TorchInductor-style lifetime aliasing, 0.00ms overhead!):
-		//   Phase 1 (Layer Fwd) : tmpNorm16 (off 0) | dFfnAct16 (off 0, non-overlapping!)
-		//   Phase 2 (LM-Head CE): dLogits16 (off 0, in-place FP16 logits -> dLogits!)
-		//   Phase 3 (FFN Bwd)   : dFfnAct16/tmpNorm16 (off 0) + dGate16 + dUp16
-		//   Phase 4 (Attn Bwd)  : tmpNorm16 (off 0) + dQ + dK + dV + dAttnOut16 + dTmpA16
-		//   Tail (All Phases)   : dTmpW16 (single reused on-the-fly FP16 weight cast buffer!)
-		align256 := func(b uint64) uint64 { return (b + 255) &^ 255 }
-		szNorm := align256(uint64(M*D) * 2)
-		szMH16 := align256(uint64(M*H) * 2)
-		szSlot0 := szMH16
-		if szNorm > szSlot0 {
-			szSlot0 = szNorm
-		}
-
-		// Phase 2: In-place FP16 logits/dLogits + lmHead on-the-fly cast (per-phase!)
-		szCE := align256(uint64(tr.ceChunkM*V) * 2)
-		szLmW := align256(uint64(V*D) * 2)
-		phaseCE := szCE + szLmW
-
-		// Phase 3: FFN Backward + ffn_down on-the-fly cast (per-phase!)
-		offGate := szSlot0
-		offUp := offGate + szMH16
-		offTmpW := offUp + szMH16
-		szLayerW := align256(uint64(max(H*D, max(tr.qDim*D, tr.kvDim*D))) * 2)
-		phaseFFN := offTmpW + szLayerW
-
-		// Phase 4: Attention Backward
-		offDQ := szNorm
-		offDK := offDQ + align256(uint64(M*tr.qDim)*4)
-		offDV := offDK + align256(uint64(M*tr.kvDim)*4)
-		offDAttnOut := offDV + align256(uint64(M*tr.kvDim)*4)
-		offDTmpA := offDAttnOut + align256(uint64(M*tr.qDim)*2)
-		phaseAttn := offDTmpA + align256(uint64(max(M*tr.qDim, M*tr.kvDim))*2)
-
-		poolBytes := phaseCE
-		if phaseFFN > poolBytes {
-			poolBytes = phaseFFN
-		}
-		if phaseAttn > poolBytes {
-			poolBytes = phaseAttn
-		}
-
-		if tr.dScratchPool, err = tr.alloc(poolBytes); err != nil {
-			return err
-		}
-		base := tr.dScratchPool
-		tr.tmpNorm16 = base
-		tr.dFfnAct16 = base
-		tr.dLogits16 = base
-		tr.dTmpW16CE = base + driver.DevicePtr(szCE)
-		tr.dGate16 = base + driver.DevicePtr(offGate)
-		tr.dUp16 = base + driver.DevicePtr(offUp)
-		tr.dTmpW16 = base + driver.DevicePtr(offTmpW)
-		tr.dQ = base + driver.DevicePtr(offDQ)
-		tr.dK = base + driver.DevicePtr(offDK)
-		tr.dV = base + driver.DevicePtr(offDV)
-		tr.dAttnOut16 = base + driver.DevicePtr(offDAttnOut)
-		tr.dTmpA16 = base + driver.DevicePtr(offDTmpA)
-		return nil
 	}
 
 	if tr.dXLast, err = tr.allocF32(M * D); err != nil {
@@ -1392,30 +1486,14 @@ func (tr *Trainer) rope(x driver.DevicePtr, M, T, nHeads int, sign float32) {
 	_ = tr.launch(tr.fnRoPE, uint32(nHeads), uint32(M), 1, 128, 1, 1, 8)
 }
 
-// ZeroGrad resets all parameter gradients to 0 on GPU (CUDA-Graphed into 1 GraphLaunch!).
+// ZeroGrad resets all parameter gradients to 0 on GPU in ONE contiguous MemsetD32Async!
 func (tr *Trainer) ZeroGrad() {
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 	_ = driver.SetCurrentContext(tr.ctx)
-	if !tr.disableGraphs && driver.SupportsGraphs() {
-		if tr.zeroGradExec == 0 {
-			if err := driver.StreamBeginCapture(tr.stream, driver.StreamCaptureModeThreadLocal); err == nil {
-				for _, p := range tr.params {
-					_ = driver.MemsetD32Async(p.g, 0, uint64(p.numElems), tr.stream)
-				}
-				if g, err := driver.StreamEndCapture(tr.stream); err == nil {
-					if exec, err := driver.GraphInstantiate(g); err == nil {
-						tr.zeroGradExec = exec
-					}
-					driver.GraphDestroy(g)
-				}
-			}
-		}
-		if tr.zeroGradExec != 0 {
-			if err := driver.GraphLaunch(tr.zeroGradExec, tr.stream); err == nil {
-				return
-			}
-		}
+	if tr.dGradSlab != 0 && tr.gradSlabU32 > 0 {
+		_ = driver.MemsetD32Async(tr.dGradSlab, 0, tr.gradSlabU32, tr.stream)
+		return
 	}
 	for _, p := range tr.params {
 		_ = driver.MemsetD32Async(p.g, 0, uint64(p.numElems), tr.stream)
@@ -2142,9 +2220,22 @@ func (tr *Trainer) Step() (float32, float32, error) {
 	tr.step++
 	lr := tr.LearningRate(tr.step)
 
-	// 1. Compute global gradient L2 norm (CUDA-Graphed into 1 GraphLaunch!)
-	runGradNorm := func() {
-		_ = driver.MemsetD32Async(tr.dNormSq, 0, 1, tr.stream)
+	// 1. Compute global gradient L2 norm in ONE single kernel launch over contiguous dGradSlab!
+	_ = driver.MemsetD32Async(tr.dNormSq, 0, 1, tr.stream)
+	if tr.dGradSlab != 0 && tr.gradSlabU32 > 0 {
+		n := uint32(tr.gradSlabU32)
+		blocks := ((n+3)/4 + 255) / 256
+		if blocks == 0 {
+			blocks = 1
+		}
+		if blocks > 256 {
+			blocks = 256
+		}
+		tr.kargs.Vals[0] = uint64(tr.dGradSlab)
+		tr.kargs.Vals[1] = uint64(tr.dNormSq)
+		tr.kargs.Vals[2] = uint64(n)
+		_ = tr.launch(tr.fnGradNormSq, blocks, 1, 1, 256, 1, 1, 3)
+	} else {
 		for _, p := range tr.params {
 			blocks := uint32(((p.numElems+3)/4 + 255) / 256)
 			if blocks == 0 {
@@ -2158,28 +2249,6 @@ func (tr *Trainer) Step() (float32, float32, error) {
 			tr.kargs.Vals[2] = uint64(uint32(p.numElems))
 			_ = tr.launch(tr.fnGradNormSq, blocks, 1, 1, 256, 1, 1, 3)
 		}
-	}
-	if !tr.disableGraphs && driver.SupportsGraphs() {
-		if tr.gradNormExec == 0 {
-			if err := driver.StreamBeginCapture(tr.stream, driver.StreamCaptureModeThreadLocal); err == nil {
-				runGradNorm()
-				if g, err := driver.StreamEndCapture(tr.stream); err == nil {
-					if exec, err := driver.GraphInstantiate(g); err == nil {
-						tr.gradNormExec = exec
-					}
-					driver.GraphDestroy(g)
-				}
-			}
-		}
-		if tr.gradNormExec != 0 {
-			if err := driver.GraphLaunch(tr.gradNormExec, tr.stream); err != nil {
-				runGradNorm()
-			}
-		} else {
-			runGradNorm()
-		}
-	} else {
-		runGradNorm()
 	}
 	if err := driver.StreamSynchronize(tr.stream); err != nil {
 		return 0, 0, err
