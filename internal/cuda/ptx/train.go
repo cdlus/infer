@@ -147,6 +147,8 @@ func BuildTrainModule(targetSM int) string {
 	EmitTrainV6MuonKernels(&b)
 	EmitTrainV6JetfireINT8Kernels(&b)
 	EmitTrainV6CCEFwdF16(&b, "train_cce_fwd_f16")
+	// Training Engine v7 Compression & Fast-Decode Architecture Kernels:
+	EmitTrainV7Kernels(&b)
 	return b.String()
 }
 
