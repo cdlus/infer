@@ -122,6 +122,15 @@ type TrainConfig struct {
 	SlidingWindow   int  // Sliding window size W (>0 enables SWA on local layers; 0 = full causal attention everywhere)
 	GlobalAttnEvery int  // When SlidingWindow > 0, every N-th layer (and final layer) uses full global attention (0 = all SWA)
 
+	// v8 Next-Gen Compression & Ultra-Fast Decode Options (stack on top of v7!):
+	UseCanonC         bool    // Allen-Zhu Canon-C residual causal depthwise Conv1d (k=4) right before MLP
+	UseX0Resid        bool    // modded-nanogpt 2026 x0 Embedding Residual Lambdas (x = lam0*x + lam1*x0)
+	UseUNetSkip       bool    // modded-nanogpt 2026 U-Net Symmetric Cross-Layer Skips (encoder -> decoder)
+	UseKVShare        bool    // Cross-Layer Attention (CLA, Brandon et al. 2024): odd layers share K/V with even layers (-50% KV!)
+	BigramHashBuckets int     // Deterministic Bigram Hash Embedding buckets (power of 2, e.g. 32768; 0 = disabled)
+	BigramHashDim     int     // Channels per bigram bucket (default min(64, Dim); <= Dim)
+	AttnGateInitBias  float32 // Initial bias for AttnGate G1 (0 = default 2.0; e.g. 0.5 for faster gating!)
+
 	// Optimization
 	Optimizer       string  // "muon8bit" (default, fastest time-to-loss), "muon", "adamw8bit", "adam-mini", or "adamw"
 	LR              float32
@@ -270,16 +279,53 @@ func (c *TrainConfig) normalize() error {
 	if c.MuonSteps > 5 {
 		c.MuonSteps = 5
 	}
+	if c.BigramHashBuckets < 0 {
+		return fmt.Errorf("train: BigramHashBuckets must be >= 0")
+	}
+	if c.BigramHashBuckets > 0 {
+		if (c.BigramHashBuckets & (c.BigramHashBuckets - 1)) != 0 {
+			return fmt.Errorf("train: BigramHashBuckets=%d must be a power of 2", c.BigramHashBuckets)
+		}
+		if c.BigramHashDim <= 0 {
+			c.BigramHashDim = 64
+			if c.BigramHashDim > c.Dim {
+				c.BigramHashDim = c.Dim
+			}
+		}
+		if c.BigramHashDim > c.Dim {
+			return fmt.Errorf("train: BigramHashDim=%d exceeds Dim=%d", c.BigramHashDim, c.Dim)
+		}
+	}
 	return nil
 }
 
 func (c TrainConfig) hasV7Arch() bool {
-	return c.UseReLUSq || c.UseQKNorm || c.UseValueResid || c.UseCanonConv || c.UseAttnGate || c.SlidingWindow > 0
+	return c.UseReLUSq || c.UseQKNorm || c.UseValueResid || c.UseCanonConv || c.UseAttnGate || c.SlidingWindow > 0 ||
+		c.UseCanonC || c.UseX0Resid || c.UseUNetSkip || c.UseKVShare || c.BigramHashBuckets > 0
+}
+
+func (c TrainConfig) isKVShared(l int) bool {
+	return c.UseKVShare && (l%2 == 1)
+}
+
+func (c TrainConfig) unetSkipSrc(l int) int {
+	if !c.UseUNetSkip || l <= c.NLayers/2 {
+		return -1
+	}
+	return c.NLayers - l
 }
 
 func (c TrainConfig) layerWindow(l int) int {
 	if c.SlidingWindow <= 0 {
 		return 0
+	}
+	if c.UseKVShare {
+		pair := l / 2
+		nPairs := (c.NLayers + 1) / 2
+		if c.GlobalAttnEvery > 0 && ((pair+1)%c.GlobalAttnEvery == 0 || pair == nPairs-1) {
+			return 0
+		}
+		return c.SlidingWindow
 	}
 	if c.GlobalAttnEvery > 0 && ((l+1)%c.GlobalAttnEvery == 0 || l == c.NLayers-1) {
 		return 0
@@ -309,19 +355,22 @@ type trainParam struct {
 }
 
 type trainLayerParams struct {
-	attnNorm  *trainParam
-	canonW    *trainParam // [4*D] f32 residual causal conv1d (when UseCanonConv)
-	wq        *trainParam
-	wk        *trainParam
-	wv        *trainParam
-	vResAlpha *trainParam // [nKV] f32 value-residual gate logit (when UseValueResid && l > 0)
-	attnGateW *trainParam // [nH, D] f32 G1 attention output gate weights (when UseAttnGate)
-	attnGateB *trainParam // [nH] f32 G1 attention output gate bias (when UseAttnGate)
-	wo        *trainParam
-	ffnNorm   *trainParam
-	w1        *trainParam // ffn_gate (nil when UseReLUSq)
-	w3        *trainParam // ffn_up
-	w2        *trainParam // ffn_down
+	attnNorm   *trainParam
+	x0Alpha    *trainParam // [2] f32 {a0, a1} x0 residual lambdas (when UseX0Resid && l > 0)
+	uSkipGamma *trainParam // [1] f32 U-Net skip weight (when UseUNetSkip && l > NLayers/2)
+	canonW     *trainParam // [4*D] f32 residual causal conv1d pre-Attn (when UseCanonConv)
+	wq         *trainParam
+	wk         *trainParam // nil when UseKVShare && l%2 == 1
+	wv         *trainParam // nil when UseKVShare && l%2 == 1
+	vResAlpha  *trainParam // [nKV] f32 value-residual gate logit (when UseValueResid && l > 0 && !isKVShared)
+	attnGateW  *trainParam // [nH, D] f32 G1 attention output gate weights (when UseAttnGate)
+	attnGateB  *trainParam // [nH] f32 G1 attention output gate bias (when UseAttnGate)
+	wo         *trainParam
+	ffnNorm    *trainParam
+	canonCW    *trainParam // [4*D] f32 residual causal conv1d pre-MLP (when UseCanonC)
+	w1         *trainParam // ffn_gate (nil when UseReLUSq)
+	w3         *trainParam // ffn_up
+	w2         *trainParam // ffn_down
 }
 
 type trainLayerAct struct {
@@ -452,6 +501,14 @@ type Trainer struct {
 	fnAttnGateBwdDX     driver.Function
 	fnFA2Fwd64F16SWA    driver.Function
 	fnFA2Bwd64SWA       driver.Function
+	// v8 Architecture kernels
+	fnX0MixFwdF16IO     driver.Function
+	fnX0MixBwdF16IO     driver.Function
+	fnUNetSkipFwdF16IO  driver.Function
+	fnUNetSkipBwdF16IO  driver.Function
+	fnAddF32ToF16       driver.Function
+	fnBigramHashFwdF16  driver.Function
+	fnBigramHashBwdF16  driver.Function
 
 	// Fast-path flags
 	useFastTC     bool    // true when UseTensorCores && swizzled ldmatrix.x4 GEMM eligible
@@ -478,6 +535,7 @@ type Trainer struct {
 	// Trainable parameters & contiguous slabs (3 cuMemAlloc total instead of ~500!)
 	params      []*trainParam
 	tokEmb      *trainParam
+	bigramEmb   *trainParam // [BigramHashDim, BigramHashBuckets] f32 (when BigramHashBuckets > 0)
 	outputNorm  *trainParam
 	lmHead      *trainParam // aliases tokEmb if TieEmbeddings == true
 	layers      []trainLayerParams
@@ -547,10 +605,14 @@ type Trainer struct {
 	dTmpA16  driver.DevicePtr
 	dTmpT16  driver.DevicePtr
 	dTmpT216 driver.DevicePtr
-	// v7 Architecture scratch buffers
-	dV0      driver.DevicePtr // [maxM, kvDim] f32 (when UseValueResid)
-	dCanon16 driver.DevicePtr // [maxM, D] f16 (aliased in dScratchPool when UseCanonConv)
-	dZGate   driver.DevicePtr // [maxM, nH] f32 (aliased in dScratchPool when UseAttnGate)
+	// v7/v8 Architecture scratch buffers
+	dV0      driver.DevicePtr   // [maxM, kvDim] f32 (when UseValueResid)
+	dX0      driver.DevicePtr   // [maxM, D] f32 (when UseX0Resid)
+	dKShare  driver.DevicePtr   // [maxM, kvDim] f32 (when UseKVShare)
+	dVShare  driver.DevicePtr   // [maxM, kvDim] f32 (when UseKVShare)
+	dSkip    []driver.DevicePtr // [NLayers] per-srcAct [maxM, D] f32 (when UseUNetSkip)
+	dCanon16 driver.DevicePtr   // [maxM, D] f16 (aliased in dScratchPool when UseCanonConv || UseCanonC)
+	dZGate   driver.DevicePtr   // [maxM, nH] f32 (aliased in dScratchPool when UseAttnGate)
 
 	allocs []driver.DevicePtr
 	step   int
@@ -616,19 +678,30 @@ func EstimateTrainVRAM(cfg TrainConfig) uint64 {
 		isFFNDown  bool
 		is2D       bool
 	}
-	descs := make([]pDesc, 0, 3+cfg.NLayers*13)
+	descs := make([]pDesc, 0, 4+cfg.NLayers*16)
 	descs = append(descs, pDesc{n: V * D, rows: V, cols: D, is2D: true})
+	if cfg.BigramHashBuckets > 0 {
+		descs = append(descs, pDesc{n: cfg.BigramHashBuckets * cfg.BigramHashDim, rows: cfg.BigramHashBuckets, cols: cfg.BigramHashDim})
+	}
 	for l := 0; l < cfg.NLayers; l++ {
 		descs = append(descs, pDesc{n: D, rows: 1, cols: D})
+		if cfg.UseX0Resid && l > 0 {
+			descs = append(descs, pDesc{n: 2, rows: 1, cols: 2})
+		}
+		if cfg.unetSkipSrc(l) >= 0 {
+			descs = append(descs, pDesc{n: 1, rows: 1, cols: 1})
+		}
 		if cfg.UseCanonConv {
 			descs = append(descs, pDesc{n: 4 * D, rows: 1, cols: 4 * D})
 		}
-		descs = append(descs,
-			pDesc{n: qDim * D, rows: qDim, cols: D, isHidden2D: true, is2D: true},
-			pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
-			pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
-		)
-		if cfg.UseValueResid && l > 0 {
+		descs = append(descs, pDesc{n: qDim * D, rows: qDim, cols: D, isHidden2D: true, is2D: true})
+		if !cfg.isKVShared(l) {
+			descs = append(descs,
+				pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
+				pDesc{n: kvDim * D, rows: kvDim, cols: D, isHidden2D: true, is2D: true},
+			)
+		}
+		if cfg.UseValueResid && l > 0 && !cfg.isKVShared(l) {
 			descs = append(descs, pDesc{n: cfg.NKVHeads, rows: 1, cols: cfg.NKVHeads})
 		}
 		if cfg.UseAttnGate {
@@ -641,6 +714,9 @@ func EstimateTrainVRAM(cfg TrainConfig) uint64 {
 			pDesc{n: D * qDim, rows: D, cols: qDim, isHidden2D: true, is2D: true},
 			pDesc{n: D, rows: 1, cols: D},
 		)
+		if cfg.UseCanonC {
+			descs = append(descs, pDesc{n: 4 * D, rows: 1, cols: 4 * D})
+		}
 		if !cfg.UseReLUSq {
 			descs = append(descs, pDesc{n: H * D, rows: H, cols: D, isHidden2D: true, is2D: true})
 		}
@@ -710,22 +786,42 @@ func EstimateTrainVRAM(cfg TrainConfig) uint64 {
 		if cfg.UseValueResid {
 			actBytes += align256(uint64(M*kvDim) * 4)
 		}
-		perLayer := align256(uint64(M*D)*2)*2 +
-			align256(uint64(M)*4)*2 +
-			align256(uint64(M*qDim)*2)*2 +
-			align256(uint64(M*kvDim)*2)*2 +
-			align256(uint64(M*cfg.NHeads)*4) +
-			align256(uint64(M*H)*2)
-		if !cfg.UseReLUSq {
-			perLayer += align256(uint64(M*H) * 2)
+		if cfg.UseX0Resid {
+			actBytes += align256(uint64(M*D) * 4)
 		}
-		if cfg.UseQKNorm {
-			perLayer += align256(uint64(M*cfg.NHeads)*4) + align256(uint64(M*cfg.NKVHeads)*4)
+		if cfg.UseKVShare {
+			actBytes += align256(uint64(M*kvDim)*4) * 2
 		}
-		if cfg.UseAttnGate {
-			perLayer += align256(uint64(M*cfg.NHeads) * 4)
+		if cfg.UseUNetSkip {
+			for l := 0; l < cfg.NLayers; l++ {
+				if cfg.unetSkipSrc(l) >= 0 {
+					actBytes += align256(uint64(M*D) * 4)
+				}
+			}
 		}
-		actBytes += perLayer * uint64(cfg.NLayers)
+		for l := 0; l < cfg.NLayers; l++ {
+			perLayer := align256(uint64(M*D)*2)*2 +
+				align256(uint64(M)*4)*2 +
+				align256(uint64(M*qDim)*2)*2 +
+				align256(uint64(M*cfg.NHeads)*4) +
+				align256(uint64(M*H)*2)
+			if !cfg.isKVShared(l) {
+				perLayer += align256(uint64(M*kvDim)*2) * 2
+			}
+			if !cfg.UseReLUSq {
+				perLayer += align256(uint64(M*H) * 2)
+			}
+			if cfg.UseQKNorm {
+				perLayer += align256(uint64(M*cfg.NHeads) * 4)
+				if !cfg.isKVShared(l) {
+					perLayer += align256(uint64(M*cfg.NKVHeads) * 4)
+				}
+			}
+			if cfg.UseAttnGate {
+				perLayer += align256(uint64(M*cfg.NHeads) * 4)
+			}
+			actBytes += perLayer
+		}
 
 		szNorm := align256(uint64(M*D) * 2)
 		szMH16 := align256(uint64(M*H) * 2)
@@ -734,16 +830,16 @@ func EstimateTrainVRAM(cfg TrainConfig) uint64 {
 		phaseFFN := szSlot0 + szMH16*2 + align256(uint64(max(H*D, max(qDim*D, kvDim*D)))*2)
 		phaseAttn := szNorm + align256(uint64(M*qDim)*4) + align256(uint64(M*kvDim)*4)*2 +
 			align256(uint64(M*qDim)*2) + align256(uint64(max(M*qDim, M*kvDim))*2)
-		if cfg.UseCanonConv {
-			phaseAttn += szNorm
-		}
 		if cfg.UseAttnGate {
 			phaseAttn += align256(uint64(M*cfg.NHeads) * 4)
 		}
-		poolBytes := max(phaseCE, max(phaseFFN, phaseAttn))
+		postPhase := max(phaseFFN, phaseAttn)
+		if cfg.UseCanonConv || cfg.UseCanonC {
+			postPhase += szNorm
+		}
+		poolBytes := max(phaseCE, postPhase)
 		if int8TCOK {
-			int8Base := max(phaseFFN, phaseAttn)
-			phaseINT8 := int8Base + align256(uint64(M*max(D, max(H, qDim)))) + align256(uint64(M)*4) +
+			phaseINT8 := postPhase + align256(uint64(M*max(D, max(H, qDim)))) + align256(uint64(M)*4) +
 				align256(uint64(max(H*D, max(qDim*D, kvDim*D)))) + align256(uint64(max(D, max(H, qDim)))*4)
 			poolBytes = max(poolBytes, phaseINT8)
 		}
@@ -951,34 +1047,52 @@ func NewTrainer(cfg TrainConfig) (*Trainer, error) {
 		initVal    float32
 		noHidden2D bool
 	}
-	specs := make([]paramInitSpec, 0, 2+cfg.NLayers*13+1)
+	specs := make([]paramInitSpec, 0, 3+cfg.NLayers*16+1)
 	specs = append(specs, paramInitSpec{dst: &tr.tokEmb, name: "token_embd.weight", dims: []uint64{uint64(cfg.Dim), uint64(cfg.VocabSize)}, decay: true, std: 0.02})
+	if cfg.BigramHashBuckets > 0 {
+		specs = append(specs, paramInitSpec{dst: &tr.bigramEmb, name: "bigram_embd.weight", dims: []uint64{uint64(cfg.BigramHashDim), uint64(cfg.BigramHashBuckets)}, decay: true, std: 0.01, noHidden2D: true})
+	}
+	gateBiasInit := cfg.AttnGateInitBias
+	if gateBiasInit == 0 {
+		gateBiasInit = 2.0
+	}
 	tr.layers = make([]trainLayerParams, cfg.NLayers)
 	for l := 0; l < cfg.NLayers; l++ {
 		pfx := fmt.Sprintf("blk.%d.", l)
 		lp := &tr.layers[l]
 		specs = append(specs, paramInitSpec{dst: &lp.attnNorm, name: pfx + "attn_norm.weight", dims: []uint64{uint64(cfg.Dim)}, initVal: 1.0})
+		if cfg.UseX0Resid && l > 0 {
+			specs = append(specs, paramInitSpec{dst: &lp.x0Alpha, name: pfx + "x0_mix.weight", dims: []uint64{2}, noHidden2D: true})
+		}
+		if cfg.unetSkipSrc(l) >= 0 {
+			specs = append(specs, paramInitSpec{dst: &lp.uSkipGamma, name: pfx + "unet_skip.weight", dims: []uint64{1}, noHidden2D: true})
+		}
 		if cfg.UseCanonConv {
 			specs = append(specs, paramInitSpec{dst: &lp.canonW, name: pfx + "attn_canon.weight", dims: []uint64{uint64(4 * cfg.Dim)}, noHidden2D: true})
 		}
-		specs = append(specs,
-			paramInitSpec{dst: &lp.wq, name: pfx + "attn_q.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.qDim)}, decay: true, std: 0.02},
-			paramInitSpec{dst: &lp.wk, name: pfx + "attn_k.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, decay: true, std: 0.02},
-			paramInitSpec{dst: &lp.wv, name: pfx + "attn_v.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, decay: true, std: 0.02},
-		)
-		if cfg.UseValueResid && l > 0 {
+		specs = append(specs, paramInitSpec{dst: &lp.wq, name: pfx + "attn_q.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.qDim)}, decay: true, std: 0.02})
+		if !cfg.isKVShared(l) {
+			specs = append(specs,
+				paramInitSpec{dst: &lp.wk, name: pfx + "attn_k.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, decay: true, std: 0.02},
+				paramInitSpec{dst: &lp.wv, name: pfx + "attn_v.weight", dims: []uint64{uint64(cfg.Dim), uint64(tr.kvDim)}, decay: true, std: 0.02},
+			)
+		}
+		if cfg.UseValueResid && l > 0 && !cfg.isKVShared(l) {
 			specs = append(specs, paramInitSpec{dst: &lp.vResAlpha, name: pfx + "attn_vres.weight", dims: []uint64{uint64(cfg.NKVHeads)}, noHidden2D: true})
 		}
 		if cfg.UseAttnGate {
 			specs = append(specs,
 				paramInitSpec{dst: &lp.attnGateW, name: pfx + "attn_gate.weight", dims: []uint64{uint64(cfg.Dim), uint64(cfg.NHeads)}, decay: true, noHidden2D: true},
-				paramInitSpec{dst: &lp.attnGateB, name: pfx + "attn_gate.bias", dims: []uint64{uint64(cfg.NHeads)}, initVal: 2.0, noHidden2D: true},
+				paramInitSpec{dst: &lp.attnGateB, name: pfx + "attn_gate.bias", dims: []uint64{uint64(cfg.NHeads)}, initVal: gateBiasInit, noHidden2D: true},
 			)
 		}
 		specs = append(specs,
 			paramInitSpec{dst: &lp.wo, name: pfx + "attn_output.weight", dims: []uint64{uint64(tr.qDim), uint64(cfg.Dim)}, decay: true, std: residScale},
 			paramInitSpec{dst: &lp.ffnNorm, name: pfx + "ffn_norm.weight", dims: []uint64{uint64(cfg.Dim)}, initVal: 1.0},
 		)
+		if cfg.UseCanonC {
+			specs = append(specs, paramInitSpec{dst: &lp.canonCW, name: pfx + "ffn_canon.weight", dims: []uint64{uint64(4 * cfg.Dim)}, noHidden2D: true})
+		}
 		if !cfg.UseReLUSq {
 			specs = append(specs, paramInitSpec{dst: &lp.w1, name: pfx + "ffn_gate.weight", dims: []uint64{uint64(cfg.Dim), uint64(cfg.HiddenDim)}, decay: true, std: 0.02})
 		}
@@ -1361,6 +1475,13 @@ func (tr *Trainer) resolveKernels() error {
 		{"train_attngate_bwd_dx", &tr.fnAttnGateBwdDX},
 		{"train_fa2_fwd_hd64_f16_swa", &tr.fnFA2Fwd64F16SWA},
 		{"train_fa2_bwd_hd64_swa", &tr.fnFA2Bwd64SWA},
+		{"train_x0mix_fwd_f16io", &tr.fnX0MixFwdF16IO},
+		{"train_x0mix_bwd_f16io", &tr.fnX0MixBwdF16IO},
+		{"train_unet_skip_fwd_f16io", &tr.fnUNetSkipFwdF16IO},
+		{"train_unet_skip_bwd_f16io", &tr.fnUNetSkipBwdF16IO},
+		{"train_add_f32_to_f16", &tr.fnAddF32ToF16},
+		{"train_bigram_hash_fwd_f16", &tr.fnBigramHashFwdF16},
+		{"train_bigram_hash_bwd_f16", &tr.fnBigramHashBwdF16},
 	}
 	for _, p := range pairs {
 		if err := get(p.name, p.dst); err != nil {
@@ -1433,9 +1554,24 @@ func (tr *Trainer) allocActivations() error {
 		dXOff := sub(uint64(M*D) * 2)
 		dXNormOff := sub(uint64(M*D) * 2)
 		dAttnDOff := sub(uint64(M*tr.Cfg.NHeads) * 4)
-		var dV0Off uint64
+		var dV0Off, dX0Off, dKShOff, dVShOff uint64
 		if tr.Cfg.UseValueResid {
 			dV0Off = sub(uint64(M*tr.kvDim) * 4)
+		}
+		if tr.Cfg.UseX0Resid {
+			dX0Off = sub(uint64(M*D) * 4)
+		}
+		if tr.Cfg.UseKVShare {
+			dKShOff = sub(uint64(M*tr.kvDim) * 4)
+			dVShOff = sub(uint64(M*tr.kvDim) * 4)
+		}
+		dSkipOffs := make([]uint64, tr.Cfg.NLayers)
+		if tr.Cfg.UseUNetSkip {
+			for l := 0; l < tr.Cfg.NLayers; l++ {
+				if src := tr.Cfg.unetSkipSrc(l); src >= 0 {
+					dSkipOffs[src] = sub(uint64(M*D) * 4)
+				}
+			}
 		}
 
 		type layerOffs struct {
@@ -1447,20 +1583,24 @@ func (tr *Trainer) allocActivations() error {
 				xIn16:  sub(uint64(M*D) * 2),
 				inv1:   sub(uint64(M) * 4),
 				q16:    sub(uint64(M*tr.qDim) * 2),
-				k16:    sub(uint64(M*tr.kvDim) * 2),
-				v16:    sub(uint64(M*tr.kvDim) * 2),
 				attn16: sub(uint64(M*tr.qDim) * 2),
 				lse:    sub(uint64(M*tr.Cfg.NHeads) * 4),
 				xMid16: sub(uint64(M*D) * 2),
 				inv2:   sub(uint64(M) * 4),
 				up16:   sub(uint64(M*H) * 2),
 			}
+			if !tr.Cfg.isKVShared(l) {
+				lo.k16 = sub(uint64(M*tr.kvDim) * 2)
+				lo.v16 = sub(uint64(M*tr.kvDim) * 2)
+			}
 			if !tr.Cfg.UseReLUSq {
 				lo.gate16 = sub(uint64(M*H) * 2)
 			}
 			if tr.Cfg.UseQKNorm {
 				lo.invQ = sub(uint64(M*tr.Cfg.NHeads) * 4)
-				lo.invK = sub(uint64(M*tr.Cfg.NKVHeads) * 4)
+				if !tr.Cfg.isKVShared(l) {
+					lo.invK = sub(uint64(M*tr.Cfg.NKVHeads) * 4)
+				}
 			}
 			if tr.Cfg.UseAttnGate {
 				lo.attnGate = sub(uint64(M*tr.Cfg.NHeads) * 4)
@@ -1486,6 +1626,21 @@ func (tr *Trainer) allocActivations() error {
 		if tr.Cfg.UseValueResid {
 			tr.dV0 = ab + driver.DevicePtr(dV0Off)
 		}
+		if tr.Cfg.UseX0Resid {
+			tr.dX0 = ab + driver.DevicePtr(dX0Off)
+		}
+		if tr.Cfg.UseKVShare {
+			tr.dKShare = ab + driver.DevicePtr(dKShOff)
+			tr.dVShare = ab + driver.DevicePtr(dVShOff)
+		}
+		if tr.Cfg.UseUNetSkip {
+			tr.dSkip = make([]driver.DevicePtr, tr.Cfg.NLayers)
+			for l := 0; l < tr.Cfg.NLayers; l++ {
+				if src := tr.Cfg.unetSkipSrc(l); src >= 0 {
+					tr.dSkip[src] = ab + driver.DevicePtr(dSkipOffs[src])
+				}
+			}
+		}
 
 		tr.acts = make([]trainLayerAct, tr.Cfg.NLayers)
 		for l := 0; l < tr.Cfg.NLayers; l++ {
@@ -1494,20 +1649,24 @@ func (tr *Trainer) allocActivations() error {
 				xIn16:     ab + driver.DevicePtr(lo.xIn16),
 				invRms1:   ab + driver.DevicePtr(lo.inv1),
 				q16:       ab + driver.DevicePtr(lo.q16),
-				k16:       ab + driver.DevicePtr(lo.k16),
-				v16:       ab + driver.DevicePtr(lo.v16),
 				attnOut16: ab + driver.DevicePtr(lo.attn16),
 				lse:       ab + driver.DevicePtr(lo.lse),
 				xMid16:    ab + driver.DevicePtr(lo.xMid16),
 				invRms2:   ab + driver.DevicePtr(lo.inv2),
 				up16:      ab + driver.DevicePtr(lo.up16),
 			}
+			if !tr.Cfg.isKVShared(l) {
+				a.k16 = ab + driver.DevicePtr(lo.k16)
+				a.v16 = ab + driver.DevicePtr(lo.v16)
+			}
 			if !tr.Cfg.UseReLUSq {
 				a.gate16 = ab + driver.DevicePtr(lo.gate16)
 			}
 			if tr.Cfg.UseQKNorm {
 				a.invRmsQ = ab + driver.DevicePtr(lo.invQ)
-				a.invRmsK = ab + driver.DevicePtr(lo.invK)
+				if !tr.Cfg.isKVShared(l) {
+					a.invRmsK = ab + driver.DevicePtr(lo.invK)
+				}
 			}
 			if tr.Cfg.UseAttnGate {
 				a.attnGate = ab + driver.DevicePtr(lo.attnGate)
@@ -1539,31 +1698,28 @@ func (tr *Trainer) allocActivations() error {
 		offDTmpA := offDAttnOut + align256(uint64(M*tr.qDim)*2)
 		phaseAttn := offDTmpA + align256(uint64(max(M*tr.qDim, M*tr.kvDim))*2)
 		var offCanon, offDZGate uint64
-		if tr.Cfg.UseCanonConv {
-			offCanon = phaseAttn
-			phaseAttn += szNorm
-		}
 		if tr.Cfg.UseAttnGate {
 			offDZGate = phaseAttn
 			phaseAttn += align256(uint64(M*tr.Cfg.NHeads) * 4)
 		}
 
-		poolBytes := phaseCE
-		if phaseFFN > poolBytes {
-			poolBytes = phaseFFN
+		postPhase := phaseFFN
+		if phaseAttn > postPhase {
+			postPhase = phaseAttn
 		}
-		if phaseAttn > poolBytes {
-			poolBytes = phaseAttn
+		if tr.Cfg.UseCanonConv || tr.Cfg.UseCanonC {
+			offCanon = postPhase
+			postPhase += szNorm
+		}
+		poolBytes := phaseCE
+		if postPhase > poolBytes {
+			poolBytes = postPhase
 		}
 
-		// v6 Phase INT8: placed after FFN/Attn backward scratch (zero overlap with Fwd or Bwd!)
+		// v6 Phase INT8: placed after FFN/Attn/Canon scratch (zero overlap with Fwd or Bwd!)
 		var offXI8, offXSc, offWI8T, offWScT uint64
 		if tr.useINT8TC {
-			int8Base := phaseFFN
-			if phaseAttn > int8Base {
-				int8Base = phaseAttn
-			}
-			offXI8 = int8Base
+			offXI8 = postPhase
 			szXI8 := align256(uint64(M * max(D, max(H, tr.qDim))))
 			offXSc = offXI8 + szXI8
 			szXSc := align256(uint64(M) * 4)
@@ -1617,7 +1773,7 @@ func (tr *Trainer) allocActivations() error {
 		tr.dV = base + driver.DevicePtr(offDV)
 		tr.dAttnOut16 = base + driver.DevicePtr(offDAttnOut)
 		tr.dTmpA16 = base + driver.DevicePtr(offDTmpA)
-		if tr.Cfg.UseCanonConv {
+		if tr.Cfg.UseCanonConv || tr.Cfg.UseCanonC {
 			tr.dCanon16 = base + driver.DevicePtr(offCanon)
 		}
 		if tr.Cfg.UseAttnGate {
@@ -2349,6 +2505,88 @@ func (tr *Trainer) attnGateBwdDX(dZ32, wg32, dXNorm16 driver.DevicePtr, M, D, nH
 	_ = tr.launch(tr.fnAttnGateBwdDX, uint32((D+255)/256), uint32(M), 1, 256, 1, 1, 6)
 }
 
+func (tr *Trainer) x0MixFwdF16IO(x16, x0_16, alpha32 driver.DevicePtr, N int) {
+	tot2 := N / 2
+	tr.kargs.Vals[0] = uint64(x16)
+	tr.kargs.Vals[1] = uint64(x0_16)
+	tr.kargs.Vals[2] = uint64(alpha32)
+	tr.kargs.Vals[3] = uint64(uint32(N))
+	_ = tr.launch(tr.fnX0MixFwdF16IO, uint32((tot2+255)/256), 1, 1, 256, 1, 1, 4)
+}
+
+func (tr *Trainer) x0MixBwdF16IO(dX16, xMix16, x0_16, alpha32, dX0_32, dAlpha32 driver.DevicePtr, N int) {
+	gx := (N + 511) / 512
+	if gx > 256 {
+		gx = 256
+	}
+	if gx < 1 {
+		gx = 1
+	}
+	tr.kargs.Vals[0] = uint64(dX16)
+	tr.kargs.Vals[1] = uint64(xMix16)
+	tr.kargs.Vals[2] = uint64(x0_16)
+	tr.kargs.Vals[3] = uint64(alpha32)
+	tr.kargs.Vals[4] = uint64(dX0_32)
+	tr.kargs.Vals[5] = uint64(dAlpha32)
+	tr.kargs.Vals[6] = uint64(uint32(N))
+	_ = tr.launch(tr.fnX0MixBwdF16IO, uint32(gx), 1, 1, 256, 1, 1, 7)
+}
+
+func (tr *Trainer) unetSkipFwdF16IO(x16, skip16, gamma32 driver.DevicePtr, N int) {
+	tot2 := N / 2
+	tr.kargs.Vals[0] = uint64(x16)
+	tr.kargs.Vals[1] = uint64(skip16)
+	tr.kargs.Vals[2] = uint64(gamma32)
+	tr.kargs.Vals[3] = uint64(uint32(N))
+	_ = tr.launch(tr.fnUNetSkipFwdF16IO, uint32((tot2+255)/256), 1, 1, 256, 1, 1, 4)
+}
+
+func (tr *Trainer) unetSkipBwdF16IO(dX16, skip16, gamma32, dSkip32, dGamma32 driver.DevicePtr, N int) {
+	gx := (N + 511) / 512
+	if gx > 256 {
+		gx = 256
+	}
+	if gx < 1 {
+		gx = 1
+	}
+	tr.kargs.Vals[0] = uint64(dX16)
+	tr.kargs.Vals[1] = uint64(skip16)
+	tr.kargs.Vals[2] = uint64(gamma32)
+	tr.kargs.Vals[3] = uint64(dSkip32)
+	tr.kargs.Vals[4] = uint64(dGamma32)
+	tr.kargs.Vals[5] = uint64(uint32(N))
+	_ = tr.launch(tr.fnUNetSkipBwdF16IO, uint32(gx), 1, 1, 256, 1, 1, 6)
+}
+
+func (tr *Trainer) addF32ToF16(dst16, src32 driver.DevicePtr, N int) {
+	tr.kargs.Vals[0] = uint64(dst16)
+	tr.kargs.Vals[1] = uint64(src32)
+	tr.kargs.Vals[2] = uint64(uint32(N))
+	_ = tr.launch(tr.fnAddF32ToF16, uint32((N+255)/256), 1, 1, 256, 1, 1, 3)
+}
+
+func (tr *Trainer) bigramHashFwdF16(tokens, biEmb32, x0_16 driver.DevicePtr, B, T, D, biDim, nBuckets int) {
+	tr.kargs.Vals[0] = uint64(tokens)
+	tr.kargs.Vals[1] = uint64(biEmb32)
+	tr.kargs.Vals[2] = uint64(x0_16)
+	tr.kargs.Vals[3] = uint64(uint32(T))
+	tr.kargs.Vals[4] = uint64(uint32(D))
+	tr.kargs.Vals[5] = uint64(uint32(biDim))
+	tr.kargs.Vals[6] = uint64(uint32(nBuckets - 1))
+	_ = tr.launch(tr.fnBigramHashFwdF16, uint32(B*T), 1, 1, 256, 1, 1, 7)
+}
+
+func (tr *Trainer) bigramHashBwdF16(dX16, tokens, dBiEmb32 driver.DevicePtr, B, T, D, biDim, nBuckets int) {
+	tr.kargs.Vals[0] = uint64(dX16)
+	tr.kargs.Vals[1] = uint64(tokens)
+	tr.kargs.Vals[2] = uint64(dBiEmb32)
+	tr.kargs.Vals[3] = uint64(uint32(T))
+	tr.kargs.Vals[4] = uint64(uint32(D))
+	tr.kargs.Vals[5] = uint64(uint32(biDim))
+	tr.kargs.Vals[6] = uint64(uint32(nBuckets - 1))
+	_ = tr.launch(tr.fnBigramHashBwdF16, uint32(B*T), 1, 1, 256, 1, 1, 7)
+}
+
 // gemmFwd runs Forward Linear Y[M, N] = beta*Y + X[M, K] @ W[N, K]^T using fast swizzled TC when K%32==0.
 func (tr *Trainer) gemmFwd(x32, x16 driver.DevicePtr, w *trainParam, out32 driver.DevicePtr, M, N, K int, beta float32) {
 	if tr.useFastTC && K >= 32 && K%32 == 0 && w.w16 != 0 && x16 != 0 {
@@ -2930,21 +3168,25 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 	mh := uint32(M * H)
 	mhVecBlocks := ((mh+7)/8 + 255) / 256
 
-	// 1. Embedding lookup directly from FP32 master table -> FP16 acts[0].xIn16 + Layer 0 initial RMSNorm
+	// 1. Embedding lookup (+ optional v8 Bigram Hash Embedding) -> FP16 acts[0].xIn16 + Layer 0 initial RMSNorm
 	tr.kargs.Vals[0] = uint64(tr.tokEmb.w)
 	tr.kargs.Vals[1] = uint64(tr.dTokens)
 	tr.kargs.Vals[2] = uint64(tr.acts[0].xIn16)
 	tr.kargs.Vals[3] = uint64(uint32(M))
 	tr.kargs.Vals[4] = uint64(uint32(D))
 	_ = tr.launch(tr.fnEmbedFwdF16, uint32(M), 1, 1, 256, 1, 1, 5)
+	if tr.Cfg.BigramHashBuckets > 0 {
+		tr.bigramHashFwdF16(tr.dTokens, tr.bigramEmb.w, tr.acts[0].xIn16, B, T, D, tr.Cfg.BigramHashDim, tr.Cfg.BigramHashBuckets)
+	}
 
 	tr.addRMSNormF16IO(tr.acts[0].xIn16, 0, tr.layers[0].attnNorm.w, 0, tr.tmpNorm16, tr.acts[0].invRms1, M, D)
 
-	// 2. Transformer Layers Forward (ZERO per-layer xNorm/ffnAct saves, optional 130-TOPS INT8 TC + v7 Arch!)
+	// 2. Transformer Layers Forward (ZERO per-layer xNorm/ffnAct saves, optional 130-TOPS INT8 TC + v7/v8 Arch!)
 	useI8 := tr.useINT8TC && M >= 128
 	for l := 0; l < tr.Cfg.NLayers; l++ {
 		lp := &tr.layers[l]
 		a := &tr.acts[l]
+		kvShared := tr.Cfg.isKVShared(l)
 
 		qkvIn := tr.tmpNorm16
 		if tr.Cfg.UseCanonConv {
@@ -2954,26 +3196,38 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 		if useI8 {
 			tr.quantF16ToI8Row(qkvIn, tr.dTmpXI8, tr.dTmpXSc, M, D)
 			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.wq.wI8, lp.wq.wI8Scale, a.q16, M, tr.qDim, D, 0.0)
-			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.wk.wI8, lp.wk.wI8Scale, a.k16, M, tr.kvDim, D, 0.0)
-			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.wv.wI8, lp.wv.wI8Scale, a.v16, M, tr.kvDim, D, 0.0)
+			if !kvShared {
+				tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.wk.wI8, lp.wk.wI8Scale, a.k16, M, tr.kvDim, D, 0.0)
+				tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.wv.wI8, lp.wv.wI8Scale, a.v16, M, tr.kvDim, D, 0.0)
+			}
 		} else {
 			tr.gemmFwdF16(qkvIn, lp.wq, a.q16, M, tr.qDim, D, 0.0)
-			tr.gemmFwdF16(qkvIn, lp.wk, a.k16, M, tr.kvDim, D, 0.0)
-			tr.gemmFwdF16(qkvIn, lp.wv, a.v16, M, tr.kvDim, D, 0.0)
+			if !kvShared {
+				tr.gemmFwdF16(qkvIn, lp.wk, a.k16, M, tr.kvDim, D, 0.0)
+				tr.gemmFwdF16(qkvIn, lp.wv, a.v16, M, tr.kvDim, D, 0.0)
+			}
 		}
-		if tr.Cfg.UseValueResid && l > 0 {
+		if tr.Cfg.UseValueResid && l > 0 && !kvShared {
 			tr.vResFwdF16IO(a.v16, tr.acts[0].v16, lp.vResAlpha.w, M, tr.Cfg.NKVHeads, tr.Cfg.HeadDim)
 		}
 		tr.ropeF16IO(a.q16, a.q16, M, T, tr.Cfg.NHeads, 1.0)
-		tr.ropeF16IO(a.k16, a.k16, M, T, tr.Cfg.NKVHeads, 1.0)
+		if !kvShared {
+			tr.ropeF16IO(a.k16, a.k16, M, T, tr.Cfg.NKVHeads, 1.0)
+		}
 		if tr.Cfg.UseQKNorm {
 			tr.qkNormFwdF16IO(a.q16, a.invRmsQ, M*tr.Cfg.NHeads)
-			tr.qkNormFwdF16IO(a.k16, a.invRmsK, M*tr.Cfg.NKVHeads)
+			if !kvShared {
+				tr.qkNormFwdF16IO(a.k16, a.invRmsK, M*tr.Cfg.NKVHeads)
+			}
 		}
 
+		kPtr, vPtr := a.k16, a.v16
+		if kvShared {
+			kPtr, vPtr = tr.acts[l-1].k16, tr.acts[l-1].v16
+		}
 		tr.kargs.Vals[0] = uint64(a.q16)
-		tr.kargs.Vals[1] = uint64(a.k16)
-		tr.kargs.Vals[2] = uint64(a.v16)
+		tr.kargs.Vals[1] = uint64(kPtr)
+		tr.kargs.Vals[2] = uint64(vPtr)
 		tr.kargs.Vals[3] = uint64(a.attnOut16)
 		tr.kargs.Vals[4] = uint64(a.lse)
 		tr.kargs.Vals[5] = uint64(uint32(B))
@@ -3003,23 +3257,29 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 		}
 		tr.addRMSNormF16IO(a.xIn16, tr.dX16, lp.ffnNorm.w, a.xMid16, tr.tmpNorm16, a.invRms2, M, D)
 
+		ffnIn := tr.tmpNorm16
+		if tr.Cfg.UseCanonC {
+			tr.canonConvFwdF16IO(tr.tmpNorm16, lp.canonCW.w, tr.dCanon16, B, T, D)
+			ffnIn = tr.dCanon16
+		}
+
 		// FFN: either 2-matrix ReLU² (v7) or 3-matrix SwiGLU!
 		if tr.Cfg.UseReLUSq {
 			if useI8 {
-				tr.quantF16ToI8Row(tr.tmpNorm16, tr.dTmpXI8, tr.dTmpXSc, M, D)
+				tr.quantF16ToI8Row(ffnIn, tr.dTmpXI8, tr.dTmpXSc, M, D)
 				tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w3.wI8, lp.w3.wI8Scale, a.up16, M, H, D, 0.0)
 			} else {
-				tr.gemmFwdF16(tr.tmpNorm16, lp.w3, a.up16, M, H, D, 0.0)
+				tr.gemmFwdF16(ffnIn, lp.w3, a.up16, M, H, D, 0.0)
 			}
 			tr.relusqFwdF16IO(a.up16, tr.dFfnAct16, M*H)
 		} else {
 			if useI8 {
-				tr.quantF16ToI8Row(tr.tmpNorm16, tr.dTmpXI8, tr.dTmpXSc, M, D)
+				tr.quantF16ToI8Row(ffnIn, tr.dTmpXI8, tr.dTmpXSc, M, D)
 				tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w1.wI8, lp.w1.wI8Scale, a.gate16, M, H, D, 0.0)
 				tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w3.wI8, lp.w3.wI8Scale, a.up16, M, H, D, 0.0)
 			} else {
-				tr.gemmFwdF16(tr.tmpNorm16, lp.w1, a.gate16, M, H, D, 0.0)
-				tr.gemmFwdF16(tr.tmpNorm16, lp.w3, a.up16, M, H, D, 0.0)
+				tr.gemmFwdF16(ffnIn, lp.w1, a.gate16, M, H, D, 0.0)
+				tr.gemmFwdF16(ffnIn, lp.w3, a.up16, M, H, D, 0.0)
 			}
 			tr.kargs.Vals[0] = uint64(a.gate16)
 			tr.kargs.Vals[1] = uint64(a.up16)
@@ -3028,7 +3288,7 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			_ = tr.launch(tr.fnSwiGLUFwdF16IO, mhVecBlocks, 1, 1, 256, 1, 1, 4)
 		}
 
-		// W2 -> FP16 dX16 + Fused Residual Add + Next Layer (or Final) RMSNorm!
+		// W2 -> FP16 dX16 + Fused Residual Add + optional v8 U-Net Skip / x0Mix + Next Layer (or Final) RMSNorm!
 		if useI8 {
 			tr.quantF16ToI8Row(tr.dFfnAct16, tr.dTmpXI8, tr.dTmpXSc, M, H)
 			tr.gemmI8F16(tr.dTmpXI8, tr.dTmpXSc, lp.w2.wI8, lp.w2.wI8Scale, tr.dX16, M, D, H, 0.0)
@@ -3039,6 +3299,18 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			nextLP := &tr.layers[l+1]
 			nextA := &tr.acts[l+1]
 			tr.addRMSNormF16IO(a.xMid16, tr.dX16, nextLP.attnNorm.w, nextA.xIn16, tr.tmpNorm16, nextA.invRms1, M, D)
+			modified := false
+			if srcAct := tr.Cfg.unetSkipSrc(l + 1); srcAct >= 0 {
+				tr.unetSkipFwdF16IO(nextA.xIn16, tr.acts[srcAct].xIn16, nextLP.uSkipGamma.w, M*D)
+				modified = true
+			}
+			if tr.Cfg.UseX0Resid {
+				tr.x0MixFwdF16IO(nextA.xIn16, tr.acts[0].xIn16, nextLP.x0Alpha.w, M*D)
+				modified = true
+			}
+			if modified {
+				tr.addRMSNormF16IO(nextA.xIn16, 0, nextLP.attnNorm.w, 0, tr.tmpNorm16, nextA.invRms1, M, D)
+			}
 		} else {
 			tr.addRMSNormF16IO(a.xMid16, tr.dX16, tr.outputNorm.w, tr.dXLast16, tr.dXFinalNorm16, tr.dInvRmsFin, M, D)
 		}
@@ -3090,10 +3362,14 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 	if tr.Cfg.UseValueResid {
 		_ = driver.MemsetD32Async(tr.dV0, 0, uint64(M*tr.kvDim), tr.stream)
 	}
+	if tr.Cfg.UseX0Resid {
+		_ = driver.MemsetD32Async(tr.dX0, 0, uint64(M*D), tr.stream)
+	}
 
 	for l := tr.Cfg.NLayers - 1; l >= 0; l-- {
 		lp := &tr.layers[l]
 		a := &tr.acts[l]
+		kvShared := tr.Cfg.isKVShared(l)
 
 		// --- FFN backward ---
 		if tr.Cfg.UseReLUSq {
@@ -3106,7 +3382,12 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			}
 			tr.relusqBwdF16IO(tr.dFfnAct16, a.up16, tr.dUp16, M*H)
 			tr.rmsNormApplyF16IO(a.xMid16, lp.ffnNorm.w, a.invRms2, tr.tmpNorm16, M, D)
-			tr.gemmBwdDWF16A(tr.dUp16, tr.tmpNorm16, lp.w3, H, D, M)
+			ffnIn := tr.tmpNorm16
+			if tr.Cfg.UseCanonC {
+				tr.canonConvFwdF16IO(tr.tmpNorm16, lp.canonCW.w, tr.dCanon16, B, T, D)
+				ffnIn = tr.dCanon16
+			}
+			tr.gemmBwdDWF16A(tr.dUp16, ffnIn, lp.w3, H, D, M)
 			if useI8 {
 				tr.gemmBwdDXI8(tr.dUp16, lp.w3, tr.dXNorm16, M, D, H, 0.0, true)
 			} else {
@@ -3136,14 +3417,19 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 
 			// Recompute xNorm2 into pooled tmpNorm16 (offset 0, dFfnAct16 is now dead!)
 			tr.rmsNormApplyF16IO(a.xMid16, lp.ffnNorm.w, a.invRms2, tr.tmpNorm16, M, D)
+			ffnIn := tr.tmpNorm16
+			if tr.Cfg.UseCanonC {
+				tr.canonConvFwdF16IO(tr.tmpNorm16, lp.canonCW.w, tr.dCanon16, B, T, D)
+				ffnIn = tr.dCanon16
+			}
 
-			tr.gemmBwdDWF16A(tr.dGate16, tr.tmpNorm16, lp.w1, H, D, M)
+			tr.gemmBwdDWF16A(tr.dGate16, ffnIn, lp.w1, H, D, M)
 			if useI8 {
 				tr.gemmBwdDXI8(tr.dGate16, lp.w1, tr.dXNorm16, M, D, H, 0.0, true)
 			} else {
 				tr.gemmBwdDXF16(tr.dGate16, lp.w1, tr.dXNorm16, M, D, H, 0.0)
 			}
-			tr.gemmBwdDWF16A(tr.dUp16, tr.tmpNorm16, lp.w3, H, D, M)
+			tr.gemmBwdDWF16A(tr.dUp16, ffnIn, lp.w3, H, D, M)
 			if useI8 {
 				tr.gemmBwdDXI8(tr.dUp16, lp.w3, tr.dXNorm16, M, D, H, 1.0, true)
 			} else {
@@ -3151,7 +3437,13 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			}
 		}
 
-		tr.rmsNormBwdF16IO(tr.dXNorm16, a.xMid16, lp.ffnNorm.w, a.invRms2, tr.dX16, lp.ffnNorm.g, M, D, 1)
+		dFFNFinal := tr.dXNorm16
+		if tr.Cfg.UseCanonC {
+			tr.canonConvBwdDWF32(tr.dXNorm16, tr.tmpNorm16, lp.canonCW.g, B, T, D)
+			tr.canonConvBwdDXF16IO(tr.dXNorm16, lp.canonCW.w, tr.dCanon16, B, T, D)
+			dFFNFinal = tr.dCanon16
+		}
+		tr.rmsNormBwdF16IO(dFFNFinal, a.xMid16, lp.ffnNorm.w, a.invRms2, tr.dX16, lp.ffnNorm.g, M, D, 1)
 
 		// --- Attention backward ---
 		woAct := a.attnOut16
@@ -3178,16 +3470,22 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 		tr.kargs.Vals[5] = uint64(64)
 		_ = tr.launch(tr.fnFA2BwdPreF16IO, uint32((T+7)/8), uint32(B*tr.Cfg.NHeads), 1, 256, 1, 1, 6)
 
+		kPtr, vPtr := a.k16, a.v16
+		dKDst, dVDst := tr.dK, tr.dV
+		if kvShared {
+			kPtr, vPtr = tr.acts[l-1].k16, tr.acts[l-1].v16
+			dKDst, dVDst = tr.dKShare, tr.dVShare
+		}
 		// Single-Load ldmatrix.x4 28.9KB 4-Warp Bc=64 FA2 Backward (Full or Sliding-Window)!
 		tr.kargs.Vals[0] = uint64(a.q16)
-		tr.kargs.Vals[1] = uint64(a.k16)
-		tr.kargs.Vals[2] = uint64(a.v16)
+		tr.kargs.Vals[1] = uint64(kPtr)
+		tr.kargs.Vals[2] = uint64(vPtr)
 		tr.kargs.Vals[3] = uint64(a.lse)
 		tr.kargs.Vals[4] = uint64(tr.dAttnD)
 		tr.kargs.Vals[5] = uint64(tr.dAttnOut16)
 		tr.kargs.Vals[6] = uint64(tr.dQ)
-		tr.kargs.Vals[7] = uint64(tr.dK)
-		tr.kargs.Vals[8] = uint64(tr.dV)
+		tr.kargs.Vals[7] = uint64(dKDst)
+		tr.kargs.Vals[8] = uint64(dVDst)
 		tr.kargs.Vals[9] = uint64(uint32(B))
 		tr.kargs.Vals[10] = uint64(uint32(T))
 		tr.kargs.Vals[11] = uint64(uint32(tr.Cfg.NHeads))
@@ -3200,11 +3498,28 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			_ = tr.launch(tr.fnFA2Bwd64, uint32((T+63)/64), uint32(B*tr.Cfg.NKVHeads), 1, 128, 1, 1, 14)
 		}
 
+		// If even layer owns a shared KV pair with odd layer l+1, merge odd layer's dKShare/dVShare now!
+		if tr.Cfg.UseKVShare && !kvShared && l+1 < tr.Cfg.NLayers {
+			nkv := uint32(M * tr.kvDim)
+			tr.kargs.Vals[0] = uint64(tr.dK)
+			tr.kargs.Vals[1] = uint64(tr.dKShare)
+			tr.kargs.Vals[2] = uint64(tr.dK)
+			tr.kargs.Vals[3] = uint64(nkv)
+			_ = tr.launch(tr.fnAdd, (nkv+255)/256, 1, 1, 256, 1, 1, 4)
+			tr.kargs.Vals[0] = uint64(tr.dV)
+			tr.kargs.Vals[1] = uint64(tr.dVShare)
+			tr.kargs.Vals[2] = uint64(tr.dV)
+			tr.kargs.Vals[3] = uint64(nkv)
+			_ = tr.launch(tr.fnAdd, (nkv+255)/256, 1, 1, 256, 1, 1, 4)
+		}
+
 		if tr.Cfg.UseQKNorm {
 			tr.qkNormBwdF32(tr.dQ, a.q16, a.invRmsQ, M*tr.Cfg.NHeads)
-			tr.qkNormBwdF32(tr.dK, a.k16, a.invRmsK, M*tr.Cfg.NKVHeads)
+			if !kvShared {
+				tr.qkNormBwdF32(tr.dK, a.k16, a.invRmsK, M*tr.Cfg.NKVHeads)
+			}
 		}
-		if tr.Cfg.UseValueResid {
+		if tr.Cfg.UseValueResid && !kvShared {
 			if l > 0 {
 				tr.vResBwdF32(tr.dV, a.v16, tr.acts[0].v16, lp.vResAlpha.w, tr.dV0, lp.vResAlpha.g, M, tr.Cfg.NKVHeads, tr.Cfg.HeadDim)
 			} else {
@@ -3217,7 +3532,7 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			}
 		}
 
-		// Recompute xNorm1 into pooled tmpNorm16 (offset 0, non-overlapping with dQ/dK/dV/dTmpA16/dCanon16/dZGate!)
+		// Recompute xNorm1 into pooled tmpNorm16
 		tr.rmsNormApplyF16IO(a.xIn16, lp.attnNorm.w, a.invRms1, tr.tmpNorm16, M, D)
 		qkvIn := tr.tmpNorm16
 		if tr.Cfg.UseCanonConv {
@@ -3233,20 +3548,22 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 			tr.gemmBwdDXF16(tr.dTmpA16, lp.wq, tr.dXNorm16, M, D, tr.qDim, 0.0)
 		}
 
-		tr.ropeF32ToF16(tr.dK, tr.dTmpA16, M, T, tr.Cfg.NKVHeads, -1.0)
-		tr.gemmBwdDWF16A(tr.dTmpA16, qkvIn, lp.wk, tr.kvDim, D, M)
-		if useI8 {
-			tr.gemmBwdDXI8(tr.dTmpA16, lp.wk, tr.dXNorm16, M, D, tr.kvDim, 1.0, true)
-		} else {
-			tr.gemmBwdDXF16(tr.dTmpA16, lp.wk, tr.dXNorm16, M, D, tr.kvDim, 1.0)
-		}
+		if !kvShared {
+			tr.ropeF32ToF16(tr.dK, tr.dTmpA16, M, T, tr.Cfg.NKVHeads, -1.0)
+			tr.gemmBwdDWF16A(tr.dTmpA16, qkvIn, lp.wk, tr.kvDim, D, M)
+			if useI8 {
+				tr.gemmBwdDXI8(tr.dTmpA16, lp.wk, tr.dXNorm16, M, D, tr.kvDim, 1.0, true)
+			} else {
+				tr.gemmBwdDXF16(tr.dTmpA16, lp.wk, tr.dXNorm16, M, D, tr.kvDim, 1.0)
+			}
 
-		tr.castF32ToF16(tr.dV, tr.dTmpA16, M*tr.kvDim)
-		tr.gemmBwdDWF16A(tr.dTmpA16, qkvIn, lp.wv, tr.kvDim, D, M)
-		if useI8 {
-			tr.gemmBwdDXI8(tr.dTmpA16, lp.wv, tr.dXNorm16, M, D, tr.kvDim, 1.0, true)
-		} else {
-			tr.gemmBwdDXF16(tr.dTmpA16, lp.wv, tr.dXNorm16, M, D, tr.kvDim, 1.0)
+			tr.castF32ToF16(tr.dV, tr.dTmpA16, M*tr.kvDim)
+			tr.gemmBwdDWF16A(tr.dTmpA16, qkvIn, lp.wv, tr.kvDim, D, M)
+			if useI8 {
+				tr.gemmBwdDXI8(tr.dTmpA16, lp.wv, tr.dXNorm16, M, D, tr.kvDim, 1.0, true)
+			} else {
+				tr.gemmBwdDXF16(tr.dTmpA16, lp.wv, tr.dXNorm16, M, D, tr.kvDim, 1.0)
+			}
 		}
 
 		dXNormFinal := tr.dXNorm16
@@ -3261,15 +3578,35 @@ func (tr *Trainer) recordForwardBackwardFP16Full(B, T int, invCount float32, doB
 		}
 
 		tr.rmsNormBwdF16IO(dXNormFinal, a.xIn16, lp.attnNorm.w, a.invRms1, tr.dX16, lp.attnNorm.g, M, D, 1)
+
+		// v8 Cross-layer residual gradients (exact reverse order of forward!):
+		//   1. If layer l's post-x0Mix xIn16 was read by a U-Net skip consumer, merge dSkip[l]!
+		if tr.Cfg.UseUNetSkip && tr.dSkip[l] != 0 {
+			tr.addF32ToF16(tr.dX16, tr.dSkip[l], M*D)
+		}
+		//   2. Backward through x0Mix (if l > 0)
+		if tr.Cfg.UseX0Resid && l > 0 {
+			tr.x0MixBwdF16IO(tr.dX16, a.xIn16, tr.acts[0].xIn16, lp.x0Alpha.w, tr.dX0, lp.x0Alpha.g, M*D)
+		}
+		//   3. Backward through U-Net skip into layer l (if l > NLayers/2)
+		if srcAct := tr.Cfg.unetSkipSrc(l); srcAct >= 0 {
+			tr.unetSkipBwdF16IO(tr.dX16, tr.acts[srcAct].xIn16, lp.uSkipGamma.w, tr.dSkip[srcAct], lp.uSkipGamma.g, M*D)
+		}
 	}
 
-	// Embedding backward from FP16 dX16
+	// Merge accumulated x0 residual gradient + Embedding & optional Bigram Hash backward!
+	if tr.Cfg.UseX0Resid {
+		tr.addF32ToF16(tr.dX16, tr.dX0, M*D)
+	}
 	tr.kargs.Vals[0] = uint64(tr.dX16)
 	tr.kargs.Vals[1] = uint64(tr.dTokens)
 	tr.kargs.Vals[2] = uint64(tr.tokEmb.g)
 	tr.kargs.Vals[3] = uint64(uint32(M))
 	tr.kargs.Vals[4] = uint64(uint32(D))
 	_ = tr.launch(tr.fnEmbedBwdF16, uint32(M), 1, 1, 256, 1, 1, 5)
+	if tr.Cfg.BigramHashBuckets > 0 {
+		tr.bigramHashBwdF16(tr.dX16, tr.dTokens, tr.bigramEmb.g, B, T, D, tr.Cfg.BigramHashDim, tr.Cfg.BigramHashBuckets)
+	}
 }
 
 // LearningRate computes the cosine-annealing + linear-warmup schedule for 1-based step.
@@ -3755,6 +4092,22 @@ func (tr *Trainer) SaveGGUF(path string, tok *tokenizer.Tokenizer, exportF16 boo
 	if tr.Cfg.SlidingWindow > 0 {
 		w.SetUint32(arch+".attention.sliding_window", uint32(tr.Cfg.SlidingWindow))
 		w.SetUint32(arch+".attention.global_every", uint32(tr.Cfg.GlobalAttnEvery))
+	}
+	if tr.Cfg.UseCanonC {
+		w.SetUint32(arch+".ffn.canon_conv_k", 4)
+	}
+	if tr.Cfg.UseX0Resid {
+		w.SetBool(arch+".x0_residual", true)
+	}
+	if tr.Cfg.UseUNetSkip {
+		w.SetBool(arch+".unet_skip", true)
+	}
+	if tr.Cfg.UseKVShare {
+		w.SetBool(arch+".attention.kv_share_cla", true)
+	}
+	if tr.Cfg.BigramHashBuckets > 0 {
+		w.SetUint32(arch+".bigram_hash_buckets", uint32(tr.Cfg.BigramHashBuckets))
+		w.SetUint32(arch+".bigram_hash_dim", uint32(tr.Cfg.BigramHashDim))
 	}
 
 	if tok != nil {
